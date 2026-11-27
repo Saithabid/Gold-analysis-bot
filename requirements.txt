@@ -2,6 +2,5 @@ dash>=2.14
 plotly>=5.18
 pandas>=2.0
 requests>=2.31
-yfinance>=0.2.40
 vaderSentiment>=3.3.2
 gunicorn>=21.2
