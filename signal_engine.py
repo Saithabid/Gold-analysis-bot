@@ -92,7 +92,7 @@ def compute(market, fred, news_items, flow):
 
     if not factors:
         return {"score": 0.0, "decision": "NO DATA", "confidence": 0.0, "prob_up": 50.0,
-                "factors": [], "news": scored}
+                "factors": [], "news": scored, "reasons": []}
 
     wsum = sum(x["weight"] for x in factors)
     score = sum(x["weight"] * x["value"] for x in factors) / wsum  # -1..+1 (missing data re-normalized)
@@ -110,5 +110,9 @@ def compute(market, fred, news_items, flow):
     agree = sum(x["weight"] for x in factors if x["value"] * sign > 0.05) / wsum
     confidence = 50 + (base - 50) * (0.5 + 0.5 * agree)  # disagreement lowers confidence
 
+    # top drivers = factors that moved the score most (shown as chips on the dashboard)
+    drivers = sorted(factors, key=lambda x: abs(x["weight"] * x["value"]), reverse=True)[:3]
+    reasons = [{"text": x["name"], "bull": x["value"] > 0} for x in drivers if abs(x["value"]) > 0.05]
+
     return {"score": score, "decision": decision, "confidence": confidence,
-            "prob_up": p_up * 100, "factors": factors, "news": scored}
+            "prob_up": p_up * 100, "factors": factors, "news": scored, "reasons": reasons}
