@@ -9,11 +9,14 @@ from datetime import datetime, timedelta, timezone
 import plotly.graph_objects as go
 from dash import Dash, Input, Output, dcc, html
 
+import ai
 import data
 import signal_engine
+import tracker
 
+VERSION = "v3"
 PKT = timezone(timedelta(hours=5))
-STATE = {"market": {}, "fred": {}, "news": [], "flow": None, "result": None, "updated": None}
+STATE = {"market": {}, "fred": {}, "news": [], "flow": None, "ai": None, "result": None, "updated": None}
 LOCK = threading.Lock()
 
 
@@ -21,9 +24,12 @@ LOCK = threading.Lock()
 def _publish():
     try:
         with LOCK:
-            STATE["result"] = signal_engine.compute(
-                STATE["market"], STATE["fred"], STATE["news"], STATE["flow"])
+            res = signal_engine.compute(STATE["market"], STATE["fred"], STATE["news"], STATE["flow"])
+            res = ai.combine(res, STATE["ai"])
+            STATE["result"] = res
             STATE["updated"] = datetime.now(PKT)
+            gold = STATE["market"].get("gold")
+        tracker.update(res, gold)  # file IO outside the lock
     except Exception as e:
         print("publish error:", e)
 
@@ -37,7 +43,7 @@ def _safe(fn):
 
 
 def refresh_loop():
-    nxt = {"fred": 0.0, "news": 0.0}
+    nxt = {"fred": 0.0, "news": 0.0, "ai": 0.0}
     while True:
         t0 = time.time()
 
@@ -72,6 +78,18 @@ def refresh_loop():
                 nxt["fred"] = time.time() + 6 * 3600
             else:
                 nxt["fred"] = time.time() + 300
+            _publish()
+
+        if ai.enabled() and time.time() >= nxt["ai"] and STATE["news"]:
+            with LOCK:
+                snap = (dict(STATE["market"]), dict(STATE["fred"]), list(STATE["news"]), STATE["flow"])
+            a = _safe(lambda: ai.ask(*snap))
+            if a:
+                with LOCK:
+                    STATE["ai"] = a
+                nxt["ai"] = time.time() + 300
+            else:
+                nxt["ai"] = time.time() + 120
             _publish()
 
         time.sleep(max(10, 60 - (time.time() - t0)))
@@ -156,6 +174,10 @@ color:#e8ecf8;font-family:Inter,system-ui,-apple-system,"Segoe UI",Roboto,sans-s
 .hchip{font-size:11px;font-weight:600;padding:5px 10px;border-radius:99px;background:var(--card);border:1px solid var(--bd);color:var(--mut)}
 .hchip b{display:inline-block;width:8px;height:8px;border-radius:50%;margin-right:6px;background:var(--am)}
 .hchip.ok b{background:var(--up)}.hchip.fail b{background:var(--dn)}
+.ainote{margin-top:12px;font-size:12px;font-weight:600;line-height:1.4;background:rgba(0,0,0,.22);border-radius:12px;padding:9px 12px}
+.rec{display:flex;flex-wrap:wrap;gap:8px;margin-bottom:10px}
+.rbox{flex:1;min-width:84px;background:rgba(255,255,255,.06);border-radius:12px;padding:8px;text-align:center}
+.rbox b{display:block;font-size:20px}.rbox span{font-size:10px;color:var(--mut);font-weight:700;letter-spacing:1px}
 .foot{color:#64748b;font-size:11px;text-align:center;margin:16px 0 6px;line-height:1.5}
 """
 
@@ -178,7 +200,7 @@ app.layout = html.Div([
 # ------------------------------------------------------------------- helpers
 CAT_COLORS = {"Gold": "#f5b301", "Fed/Macro": "#38bdf8", "Iran/Gulf": "#fb923c",
               "Russia/Ukraine": "#a78bfa", "USA Politics": "#2dd4bf"}
-HEALTH_LABELS = [("market", "Prices"), ("fred", "Fed/Yields"), ("news", "News"), ("flow", "Order flow")]
+HEALTH_LABELS = [("market", "Prices"), ("fred", "Fed/Yields"), ("news", "News"), ("flow", "Order flow"), ("ai", "AI")]
 
 
 def _cls(v, eps=0.005):
@@ -211,7 +233,7 @@ def health_strip():
 def topbar(updated):
     live = updated is not None
     return html.Div([
-        html.Div(["◆ GOLD PULSE", html.Small("XAUUSD LIVE MONITOR")], className="brand"),
+        html.Div(["◆ GOLD PULSE", html.Small(f"XAUUSD LIVE MONITOR · {VERSION}")], className="brand"),
         html.Div([html.Span(className="dot" if live else "dot wait"),
                   html.Span(f"Updated {updated.strftime('%H:%M:%S')} PKT" if live else "Connecting...")],
                  className="live"),
@@ -258,6 +280,8 @@ def hero(res):
         "SELL": ("sell", "▼ SELL", "DUMP signal: gold neeche jane ke chances zyada"),
         "NEUTRAL": ("neutral", "● WAIT", "Direction saaf nahi, abhi wait karein"),
     }[dec]
+    if res.get("agreement") == "conflict":
+        cfg = (cfg[0], cfg[1], "AI aur engine mein ikhtilaf hai, abhi wait karein")
     chips = [html.Span(f"{'▲' if r['bull'] else '▼'} {r['text']}", className="chip") for r in res["reasons"]]
     return html.Div([
         html.Div("GOLD (XAUUSD) SIGNAL", className="hero-tag"),
@@ -270,7 +294,26 @@ def hero(res):
         ], className="hero-row"),
         html.Div(html.Div(style={"width": f"{max(2, min(100, conf))}%"}), className="hero-bar"),
         html.Div(chips, className="chips"),
+        html.Div(res.get("ai_note", ""), className="ainote"),
     ], className=f"hero {cfg[0]}")
+
+
+def record_card():
+    s = tracker.stats()
+    boxes = []
+    for h, (hit, n) in s["hz"].items():
+        boxes.append(html.Div([html.B(f"{hit / n * 100:.0f}%" if n else "-"), html.Span(f"{h} sahi ({hit}/{n})")], className="rbox"))
+    recent = []
+    for r in s["recent"]:
+        o = r.get("out", {})
+        marks = " ".join(f"{h}{'✔' if o[h] else '✖'}" if o.get(h) is not None else f"{h}⏳" for h in ("1h", "4h"))
+        t = datetime.fromtimestamp(r["ts"], PKT).strftime("%d %b %H:%M")
+        recent.append(html.Span(f"{'▲ BUY' if r['dir'] == 'BUY' else '▼ SELL'} {t} · {marks}", className="hchip"))
+    note = (f"Ab tak {s['total']} signals log hue. Kam se kam 30 signals ke baad hi % par bharosa karein. "
+            "Free server restart/redeploy par yeh history reset ho sakti hai.")
+    return html.Div([html.H3("Signal track record (asli accuracy)"), html.Div(boxes, className="rec"),
+                     html.Div(recent, className="health", style={"marginTop": "0"}), html.Div(note, className="small")],
+                    className="card")
 
 
 def build():
@@ -310,10 +353,11 @@ def build():
     # tiles
     tiles = []
     if g:
-        tiles.append(tile("Gold", f"{g['last']:,.1f}", f"{g['pct_1d']:+.2f}%", g["pct_1d"]))
+        tiles.append(tile("Gold" if g.get("src") != "Kraken PAXG" else "Gold (PAXG)", f"{g['last']:,.1f}",
+                          f"{g['pct_1d']:+.2f}%", g["pct_1d"]))
     d = mk.get("dxy")
     if d:
-        tiles.append(tile("Dollar DXY", f"{d['last']:.2f}", f"{d['pct_1d']:+.2f}%", d["pct_1d"],
+        tiles.append(tile("Dollar DXY" if d.get("src") != "FRED" else "USD index*", f"{d['last']:.2f}", f"{d['pct_1d']:+.2f}%", d["pct_1d"],
                           0 if abs(d["pct_1d"]) < 0.05 else -d["pct_1d"]))
     for key, label in (("us10y", "US 10Y"), ("us5y", "US 5Y"), ("us3m", "US 3M")):
         y = mk.get(key)
@@ -372,11 +416,23 @@ def build():
                     className="card")
 
     left = [hero(res), meter, flow, html.Div(tiles, className="tiles")]
-    right = [c for c in (chart, factors) if c is not None]
+    right = [c for c in (chart, factors, record_card()) if c is not None]
     foot = html.Div("Sirf information/educational maqsad ke liye, financial advice nahi. Signal 100% sahi nahi hota. "
                     "Hamesha stop-loss use karein.", className="foot")
     return [top, html.Div([html.Div(left, className="col"), html.Div(right, className="col")], className="cols"),
             html.Div(news, style={"marginTop": "14px"}), health_strip(), foot]
+
+
+@server.route("/status")
+def status():
+    """Open  https://<your-app>.onrender.com/status  to see what works and the last errors."""
+    from flask import jsonify
+    with LOCK:
+        res, upd = STATE["result"], STATE["updated"]
+    return jsonify(version=VERSION, updated=str(upd), decision=res["decision"] if res else None,
+                   confidence=round(res["confidence"], 1) if res else None,
+                   agreement=res.get("agreement") if res else None,
+                   gemini_key_set=ai.enabled(), health=data.HEALTH, last_errors=data.LAST_ERR)
 
 
 @app.callback(Output("root", "children"), Input("tick", "n_intervals"), Input("boot", "n_intervals"))
