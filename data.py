@@ -1,9 +1,11 @@
 """Free data collectors. No API keys needed.
-Prices: Yahoo Finance chart API (direct, fast) with yfinance as backup.
+Prices: Yahoo Finance chart API first; if Yahoo blocks the server, automatic BACKUPS:
+  gold -> Kraken PAXG/USD (gold-backed token, tracks spot), others -> FRED daily series.
 Rates: FRED CSV.  News: Google News RSS.  Order flow: Kraken / Binance / OKX public APIs.
-Every fetcher writes its status into HEALTH so the dashboard can show what works."""
+Every fetcher writes its status into HEALTH (shown on dashboard) and errors into LAST_ERR (/status page)."""
 import csv
 import io
+from collections import Counter
 import xml.etree.ElementTree as ET
 from concurrent.futures import ThreadPoolExecutor
 from email.utils import parsedate_to_datetime
@@ -18,8 +20,7 @@ UA = {
     "Accept": "application/json,text/plain,*/*",
 }
 
-# key -> candidate Yahoo symbols (first one that works is used)
-SYMBOLS = {
+SYMBOLS = {  # key -> candidate Yahoo symbols
     "gold": ["GC=F", "XAUUSD=X"],
     "dxy": ["DX-Y.NYB", "DX=F"],
     "us10y": ["^TNX"],
@@ -28,6 +29,10 @@ SYMBOLS = {
     "us3m": ["^IRX"],
     "wti": ["CL=F"],
     "brent": ["BZ=F"],
+}
+FRED_BACKUP = {  # key -> FRED series (daily, 1 day delayed) used when Yahoo is blocked
+    "dxy": "DTWEXBGS", "us10y": "DGS10", "us5y": "DGS5", "us30y": "DGS30",
+    "us3m": "DGS3MO", "wti": "DCOILWTICO", "brent": "DCOILBRENTEU",
 }
 
 NEWS_QUERIES = {
@@ -38,11 +43,17 @@ NEWS_QUERIES = {
     "USA Politics": "US sanctions OR tariffs OR White House economy",
 }
 
-HEALTH = {k: {"ok": None, "detail": "waiting"} for k in ("market", "fred", "news", "flow")}
+HEALTH = {k: {"ok": None, "detail": "waiting"} for k in ("market", "fred", "news", "flow", "ai")}
+HEALTH["ai"] = {"ok": None, "detail": "not connected"}
+LAST_ERR = {}
 
 
 def _health(name, ok, detail):
     HEALTH[name] = {"ok": ok, "detail": detail}
+
+
+def _err(name, e):
+    LAST_ERR[name] = repr(e)[:200]
 
 
 # ----------------------------------------------------------------- prices
@@ -51,9 +62,7 @@ def _yahoo_chart(sym, interval, rng):
         try:
             r = requests.get(
                 f"https://{host}.finance.yahoo.com/v8/finance/chart/{quote(sym)}",
-                params={"interval": interval, "range": rng},
-                headers=UA, timeout=10,
-            )
+                params={"interval": interval, "range": rng}, headers=UA, timeout=10)
             r.raise_for_status()
             res = r.json()["chart"]["result"][0]
             closes = res["indicators"]["quote"][0]["close"]
@@ -61,36 +70,37 @@ def _yahoo_chart(sym, interval, rng):
                           dtype="float64").dropna()
             if len(s) >= 3:
                 return s
-        except Exception:
+        except Exception as e:
+            _err("yahoo", f"{sym}: {e!r}")
             continue
     return None
 
 
-def _yf_series(sym, interval, rng):
-    try:
-        import yfinance as yf
-        s = yf.Ticker(sym).history(period=rng, interval=interval)["Close"].dropna()
-        return s if len(s) >= 3 else None
-    except Exception:
-        return None
-
-
-PLANS = [("15m", "5d", 6), ("1h", "1mo", 6), ("1d", "3mo", 3)]
-
-
-def _series(sym):
-    for interval, rng, need in PLANS:
+def _yahoo_series(sym):
+    for interval, rng, need in (("15m", "5d", 6), ("1d", "3mo", 3)):
         s = _yahoo_chart(sym, interval, rng)
-        if s is not None and len(s) >= need:
-            return s
-    for interval, rng, need in (PLANS[0], PLANS[2]):  # backup: yfinance library
-        s = _yf_series(sym, interval, rng)
         if s is not None and len(s) >= need:
             return s
     return None
 
 
-def _stats(s):
+def _kraken_gold():
+    r = requests.get("https://api.kraken.com/0/public/OHLC",
+                     params={"pair": "PAXGUSD", "interval": 15}, headers=UA, timeout=12).json()
+    res = r["result"]
+    rows = res[next(k for k in res if k != "last")]
+    return pd.Series([float(x[4]) for x in rows],
+                     index=pd.to_datetime([int(x[0]) for x in rows], unit="s", utc=True), dtype="float64")
+
+
+def _fred_series(sid):
+    r = requests.get(f"https://fred.stlouisfed.org/graph/fredgraph.csv?id={sid}", headers=UA, timeout=20)
+    r.raise_for_status()
+    rows = [(d, float(v)) for d, v in list(csv.reader(io.StringIO(r.text)))[1:] if v not in (".", "")][-80:]
+    return pd.Series([v for _, v in rows], index=pd.to_datetime([d for d, _ in rows], utc=True), dtype="float64")
+
+
+def _stats(s, src):
     last_ts = s.index[-1]
     last = float(s.iloc[-1])
 
@@ -99,41 +109,45 @@ def _stats(s):
         return float(prev.iloc[-1]) if len(prev) else float(s.iloc[0])
 
     h1, d1 = at(1), at(24)
-    return {
-        "last": last,
-        "pct_1h": (last / h1 - 1) * 100 if h1 else 0.0,
-        "pct_1d": (last / d1 - 1) * 100 if d1 else 0.0,
-        "chg_1d": last - d1,
-        "series": s,
-    }
+    return {"last": last, "pct_1h": (last / h1 - 1) * 100 if h1 else 0.0,
+            "pct_1d": (last / d1 - 1) * 100 if d1 else 0.0, "chg_1d": last - d1,
+            "series": s, "src": src}
 
 
 def _one(key):
-    try:
-        for sym in SYMBOLS[key]:
-            s = _series(sym)
+    for sym in SYMBOLS[key]:
+        try:
+            s = _yahoo_series(sym)
             if s is not None:
-                return key, _stats(s)
-    except Exception:
-        pass
+                return key, _stats(s, "Yahoo")
+        except Exception as e:
+            _err("yahoo", e)
+    try:  # backups
+        if key == "gold":
+            return key, _stats(_kraken_gold(), "Kraken PAXG")
+        if key in FRED_BACKUP:
+            return key, _stats(_fred_series(FRED_BACKUP[key]), "FRED")
+    except Exception as e:
+        _err("backup_" + key, e)
     return key, None
 
 
 def fetch_market():
-    """Returns {key: {last, pct_1h, pct_1d, chg_1d, series} or None}."""
+    """Returns {key: {last, pct_1h, pct_1d, chg_1d, series, src} or None}."""
     out = {}
     with ThreadPoolExecutor(max_workers=8) as ex:
         for key, st in ex.map(_one, list(SYMBOLS)):
             out[key] = st
-    ok = sum(1 for v in out.values() if v)
-    _health("market", ok > 0, f"{ok}/{len(out)} symbols")
+    c = Counter(v["src"] for v in out.values() if v)
+    ok = sum(c.values())
+    detail = f"{ok}/{len(out)} (" + ", ".join(f"{k} {n}" for k, n in c.items()) + ")" if ok else f"0/{len(out)} failed"
+    _health("market", ok > 0, detail)
     return out
 
 
 # ------------------------------------------------------------------- FRED
 def _fred(series_id):
-    r = requests.get(f"https://fred.stlouisfed.org/graph/fredgraph.csv?id={series_id}",
-                     headers=UA, timeout=20)
+    r = requests.get(f"https://fred.stlouisfed.org/graph/fredgraph.csv?id={series_id}", headers=UA, timeout=20)
     r.raise_for_status()
     rows = list(csv.reader(io.StringIO(r.text)))[1:]
     return [float(v) for _, v in rows if v not in (".", "")]
@@ -145,13 +159,13 @@ def fetch_fred():
     try:
         v = _fred("DFF")
         out["fedfunds"] = {"last": v[-1]}
-    except Exception:
-        pass
+    except Exception as e:
+        _err("fred", e)
     try:
         v = _fred("DFII10")
         out["real10"] = {"last": v[-1], "chg5": v[-1] - v[-6] if len(v) > 6 else 0.0}
-    except Exception:
-        pass
+    except Exception as e:
+        _err("fred", e)
     ok = sum(1 for v in out.values() if v)
     _health("fred", ok > 0, f"{ok}/2 series")
     return out
@@ -179,7 +193,8 @@ def _news_one(item, per_query=12):
             if len(rows) >= per_query:
                 break
         return cat, rows
-    except Exception:
+    except Exception as e:
+        _err("news", e)
         return cat, None
 
 
@@ -195,8 +210,7 @@ def fetch_news():
                     continue
                 seen.add(r["title"])
                 items.append(r)
-    detail = f"{len(items)} headlines" + (f", {fails} feed fail" if fails else "")
-    _health("news", len(items) > 0, detail)
+    _health("news", len(items) > 0, f"{len(items)} headlines" + (f", {fails} feed fail" if fails else ""))
     return items
 
 
@@ -260,7 +274,7 @@ def fetch_orderflow():
             if res:
                 _health("flow", True, res["source"])
                 return res
-        except Exception:
-            continue
+        except Exception as e:
+            _err("flow", e)
     _health("flow", False, "all sources unreachable")
     return None
