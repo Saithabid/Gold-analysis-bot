@@ -28,23 +28,24 @@ class SignalState:
             self.entry = price if tgt in ("BUY", "SELL") else None
         self.pend = None
 
-    def step(self, eff, event, price, now=None):
+    def step(self, eff, event, price, now=None, fast=False):
         now = now or time.time()
+        k = 0.25 if fast else 1.0   # fast mode (data release / shock): 4x quicker to confirm
         tgt = "BUY" if eff >= ENTER else "SELL" if eff <= -ENTER else "NEUTRAL"
         if self.cur is None:
             self._set(tgt, price, now)
         elif tgt == self.cur:
             self.pend = None
         elif self.cur == "NEUTRAL":
-            if event or self._persist(tgt, 90, now):
+            if event or self._persist(tgt, 90 * k, now):
                 self._set(tgt, price, now)
         elif tgt == "NEUTRAL":
-            if abs(eff) < FADE and self._persist("NEUTRAL", 180, now):
+            if abs(eff) < FADE and self._persist("NEUTRAL", 180 * k, now):
                 self._set("NEUTRAL", price, now)
             elif abs(eff) >= FADE:
                 self.pend = None  # still leaning our way: keep holding
         else:  # opposite direction
-            if abs(eff) >= FLIP and (event or self._persist(tgt, 180, now)):
+            if abs(eff) >= FLIP and (event or self._persist(tgt, 180 * k, now)):
                 self._set(tgt, price, now)
             elif abs(eff) < FLIP:
                 self.pend = None
