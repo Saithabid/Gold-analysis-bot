@@ -44,7 +44,7 @@ def score_news(items):
         s = score_headline(it["title"])
         age_h = (now - it["ts"]) / 3600 if it.get("ts") else 12
         w = math.exp(-max(age_h, 0) / 8.0)  # newer headlines count more
-        scored.append({**it, "score": s, "w": w})
+        scored.append({**it, "score": s, "w": w, "impact": round(s * w * 100)})
         if abs(s) > 0.01:  # neutral headlines don't dilute the signal
             num += s * w
             den += w
@@ -82,10 +82,11 @@ def compute(market, fred, news_items, flow):
         v = math.tanh((flow["buy_ratio"] - 0.5) * 5)
         if flow.get("book_imbalance") is not None:
             v = 0.7 * v + 0.3 * math.tanh((flow["book_imbalance"] - 0.5) * 5)
-        add("Order flow", 0.12, v, f"Buy {flow['buy_ratio']*100:.0f}% / Sell {100-flow['buy_ratio']*100:.0f}% ({flow['source']})")
+        add("Order flow (proxy)", 0.06, v, f"Buy {flow['buy_ratio']*100:.0f}% / Sell {100-flow['buy_ratio']*100:.0f}% ({flow['source']})")
     g = m.get("gold")
     if g:
-        add("Gold momentum", 0.13, _tanh(g["pct_1h"], 0.25), f"{g['last']:.1f} ({g['pct_1h']:+.2f}% 1h, {g['pct_1d']:+.2f}% 24h)")
+        mom = 0.5 * _tanh(g.get("pct_15m", g["pct_1h"]), 0.10) + 0.5 * _tanh(g["pct_1h"], 0.25)
+        add("Gold momentum", 0.15, mom, f"{g['last']:.1f} ({g.get('pct_15m', 0):+.2f}% 15m, {g['pct_1h']:+.2f}% 1h, {g['pct_1d']:+.2f}% 24h)")
     o = m.get("wti")
     if o:
         add("Crude oil (WTI)", 0.05, _tanh(o["pct_1d"], 2.0), f"{o['last']:.2f} ({o['pct_1d']:+.2f}% 24h)")
