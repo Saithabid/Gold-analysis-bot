@@ -1,28 +1,81 @@
-"""Panel of Gemini analysts (free API). Three roles read the same verified data independently;
-the panel only gives BUY/SELL when the majority agrees, otherwise NEUTRAL.
-combine() then merges the panel with the rule engine and applies the price-verification gate."""
+"""Panel of Gemini analysts (free API) in ONE request: Macro, Geopolitics and Skeptic answer together
+(1 call instead of 3 = 3x faster and 3x cheaper on the free quota). BUY/SELL only when the majority agrees.
+Models are auto-discovered from the API (so renamed/retired models do not break it) and tried in order,
+with cool-downs on 429/404 and a rolling 24h call budget. combine() merges the panel with the rule engine."""
 import json
 import os
 import re
 import time
-from concurrent.futures import ThreadPoolExecutor
+from collections import deque
 
 import requests
 
 import data
 
-MODELS = [m for m in (os.environ.get("GEMINI_MODEL"), "gemini-2.5-flash", "gemini-2.0-flash") if m]
-CONF_CAP = 90  # never display more than this: nobody can honestly be 99% sure about gold
+CONF_CAP = 90          # never display more than this: nobody can honestly be 99% sure about gold
+AI_STALE_S = 1200      # an AI view older than 20 min is ignored
+DAILY_CAP = int(os.environ.get("GEMINI_DAILY_CAP") or 900)
+STATIC_MODELS = ["gemini-2.5-flash-lite", "gemini-2.5-flash", "gemini-2.0-flash"]
+_BAD = re.compile(r"preview|exp|tts|image|live|audio|thinking|8b|robotics|computer|embed|vision", re.I)
+_CALLS = deque()       # timestamps of calls in the last 24h
+_COOL = {}             # model -> cooldown until
+_MODELS = {"list": None, "t": 0.0}
 
-ROLES = {
-    "Macro": "You are a macro strategist. Focus on the US dollar, real yields, Treasury yields, the Fed, inflation and jobs data.",
-    "Geopolitics": "You are a geopolitical and news analyst. Focus on US policy, Iran/Gulf, Israel, Russia/Ukraine and any shock headline, and whether it is risk-off (bullish gold) or de-escalation (bearish gold).",
-    "Skeptic": "You are a risk skeptic. Actively look for why an obvious call could be wrong: news already priced in, stale or mixed data, crowded positioning. Answer NEUTRAL unless the evidence is strong and consistent.",
-}
+SYSTEM = ("You simulate a panel of three INDEPENDENT gold (XAUUSD) analysts who each read the same data.\n"
+          "1) Macro: US dollar, real/Treasury yields, the Fed, CPI/PPI/inflation/jobs data.\n"
+          "2) Geopolitics: US policy, Iran/Gulf, Israel, Russia/Ukraine and shock headlines (risk-off = bullish gold, "
+          "de-escalation = bearish gold).\n"
+          "3) Skeptic: actively look for why an obvious call could be wrong (priced-in news, stale/mixed data, "
+          "crowded positioning); answer NEUTRAL unless evidence is strong and consistent.\n"
+          'Reply with JSON only: {"analysts":[{"role":"Macro","decision":"BUY|SELL|NEUTRAL","confidence":50-90,'
+          '"reason":"max 25 words"},{"role":"Geopolitics",...},{"role":"Skeptic",...}]}')
 
 
 def enabled():
     return bool(data.key("GEMINI_API_KEY"))
+
+
+def calls_24h():
+    now = time.time()
+    while _CALLS and now - _CALLS[0] > 86400:
+        _CALLS.popleft()
+    return len(_CALLS)
+
+
+def _discover(apikey):
+    now = time.time()
+    if _MODELS["list"] is not None and now - _MODELS["t"] < 6 * 3600:
+        return _MODELS["list"]
+    names = []
+    try:
+        r = requests.get("https://generativelanguage.googleapis.com/v1beta/models",
+                         params={"key": apikey, "pageSize": 200}, timeout=10)
+        r.raise_for_status()
+        for m in r.json().get("models", []):
+            n = m.get("name", "").replace("models/", "")
+            if "generateContent" in m.get("supportedGenerationMethods", []) and re.search(r"gemini-.*flash", n) \
+                    and not _BAD.search(n):
+                names.append(n)
+    except Exception as e:
+        data._err("ai_models", e)
+
+    def ver(n):
+        m = re.search(r"gemini-(\d+(?:\.\d+)?)", n)
+        return float(m.group(1)) if m else 0.0
+
+    names.sort(key=lambda n: (0 if "lite" in n else 1, -ver(n)))   # lite first: biggest free quota
+    _MODELS["list"], _MODELS["t"] = names, (now if names else now - 5.5 * 3600)
+    return names
+
+
+def model_chain(apikey):
+    chain, seen = [], set()
+    for n in [os.environ.get("GEMINI_MODEL", "").strip()] + _discover(apikey)[:5] + STATIC_MODELS:
+        if n and n not in seen:
+            seen.add(n)
+            chain.append(n)
+    now = time.time()
+    return [n for n in chain if _COOL.get(n, 0) <= now]
 
 
 def _fmt(d, nd=2):
@@ -32,14 +85,12 @@ def _fmt(d, nd=2):
             f"1h {d.get('pct_1h', 0):+.2f}%, 24h {d['pct_1d']:+.2f}%)")
 
 
-def build_prompt(market, fred, news, flow, event=None, verif=None):
+def build_prompt(market, fred, news, flow, event=None, verif=None, cal=None, reaction=None):
     m, f = market or {}, fred or {}
-    lines = [f"Gold (XAUUSD): {_fmt(m.get('gold'))}",
-             f"US Dollar index: {_fmt(m.get('dxy'))}",
-             f"US 10Y yield %: {_fmt(m.get('us10y'), 3)}",
-             f"WTI crude: {_fmt(m.get('wti'))}", f"Brent crude: {_fmt(m.get('brent'))}",
-             f"Nasdaq-100 (US100): {_fmt(m.get('ndx'))}", f"Dow (US30): {_fmt(m.get('dji'))}",
-             f"VIX: {_fmt(m.get('vix'))}"]
+    lines = [f"Gold (XAUUSD): {_fmt(m.get('gold'))}", f"US Dollar index: {_fmt(m.get('dxy'))}",
+             f"US 10Y yield %: {_fmt(m.get('us10y'), 3)}", f"WTI crude: {_fmt(m.get('wti'))}",
+             f"Brent crude: {_fmt(m.get('brent'))}", f"Nasdaq-100 (US100): {_fmt(m.get('ndx'))}",
+             f"Dow (US30): {_fmt(m.get('dji'))}", f"Nifty 50: {_fmt(m.get('nifty'))}", f"VIX: {_fmt(m.get('vix'))}"]
     if f.get("real10"):
         lines.append(f"10Y real yield: {f['real10']['last']:.2f}% (5d change {f['real10']['chg5']*100:+.0f} bp)")
     if f.get("fedfunds"):
@@ -48,76 +99,104 @@ def build_prompt(market, fred, news, flow, event=None, verif=None):
         lines.append(f"Gold-token order flow (proxy, {flow['source']}): taker buy {flow['buy_ratio']*100:.0f}%")
     if verif and verif.get("price"):
         lines.append(f"Verified gold spot: {verif['price']:.2f} ({verif['status']}, {len(verif['sources'])} sources)")
+    extra = ""
+    if cal and cal.get("current"):
+        e, now = cal["current"], time.time()
+        mins = (e["ts"] - now) / 60
+        when = f"in {mins:.0f} min" if mins > 0 else f"{-mins:.0f} min ago"
+        extra += (f"\n\nSCHEDULED US RELEASE: {e['title']} (impact {e['impact']}) {when}; "
+                  f"forecast {e['forecast'] or 'n/a'}, previous {e['previous'] or 'n/a'}.")
+        if reaction and reaction.get("move_pct") is not None:
+            extra += f" Gold moved {reaction['move_pct']:+.2f}% since the release."
+        extra += " Compare the ACTUAL figure in the newest headlines with the forecast: a hot print is bearish for gold, a cool/weak print is bullish."
+    elif cal and cal.get("next"):
+        n = cal["next"][0]
+        extra += f"\n\nNEXT US RELEASE: {n['title']} in {(n['ts'] - time.time()) / 60:.0f} min."
+    if event:
+        extra += "\n\nBREAKING TRIGGER(S): " + "; ".join(event) + "\nTreat these as the most important input."
     heads = []
     for n in (news or [])[:30]:
         age = f"{int((time.time() - n['ts']) / 60)}m ago" if n.get("ts") else ""
         heads.append(f"- [{n['cat']}] {n['title']} ({age})")
-    ev = ""
-    if event:
-        ev = "\n\nBREAKING TRIGGER(S): " + "; ".join(event) + "\nTreat these as the most important input."
     return ("Using ONLY the data below, judge the most likely direction of gold over the next 15-60 minutes. "
             "If evidence is mixed or weak, answer NEUTRAL. Never claim certainty.\n\nMARKET DATA\n" + "\n".join(lines) +
-            ev + "\n\nLATEST HEADLINES (last 48h)\n" + "\n".join(heads) +
-            '\n\nReply with JSON only: {"decision":"BUY"|"SELL"|"NEUTRAL","confidence":<integer 50-90>,'
-            '"reason":"<max 25 words>"}')
+            extra + "\n\nLATEST HEADLINES (last 48h, newest first)\n" + "\n".join(heads))
 
 
-def _call(role, prompt, apikey):
-    for model in MODELS:
+def _panel_call(prompt, apikey):
+    """One request -> list of analyst votes. Raises RuntimeError if every model failed."""
+    last = "no model available"
+    for model in model_chain(apikey):
         try:
             r = requests.post(
                 f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
                 params={"key": apikey},
-                json={"systemInstruction": {"parts": [{"text": ROLES[role]}]},
+                json={"systemInstruction": {"parts": [{"text": SYSTEM}]},
                       "contents": [{"parts": [{"text": prompt}]}],
                       "generationConfig": {"temperature": 0.2, "responseMimeType": "application/json"}},
                 timeout=30)
+            if r.status_code == 429:
+                _COOL[model] = time.time() + 120
+                last = f"{model}: 429 rate/quota limit"
+                continue
+            if r.status_code in (400, 403, 404):
+                _COOL[model] = time.time() + 6 * 3600 if r.status_code == 404 else time.time() + 900
+                last = f"{model}: HTTP {r.status_code} {r.text[:100]}"
+                continue
             r.raise_for_status()
+            _CALLS.append(time.time())
             txt = r.json()["candidates"][0]["content"]["parts"][0]["text"]
             txt = re.sub(r"^```(?:json)?|```$", "", txt.strip(), flags=re.M).strip()
             j = json.loads(txt)
-            dec = str(j["decision"]).upper().strip()
-            if dec not in ("BUY", "SELL", "NEUTRAL"):
-                raise ValueError("bad decision " + dec)
-            return {"role": role, "decision": dec, "model": model,
-                    "confidence": max(50, min(CONF_CAP, int(float(j.get("confidence", 60))))),
-                    "reason": str(j.get("reason", ""))[:200]}
+            raw = j["analysts"] if isinstance(j, dict) and "analysts" in j else [j] if isinstance(j, dict) else j
+            votes = []
+            for a in raw:
+                dec = str(a.get("decision", "")).upper().strip()
+                if dec not in ("BUY", "SELL", "NEUTRAL"):
+                    continue
+                votes.append({"role": str(a.get("role", "Panel"))[:14], "decision": dec, "model": model,
+                              "confidence": max(50, min(CONF_CAP, int(float(a.get("confidence", 60))))),
+                              "reason": str(a.get("reason", ""))[:200]})
+            if not votes:
+                raise ValueError("no valid analyst answers")
+            return votes
         except Exception as e:
-            data._err("ai_" + role, f"{model}: {e!r}")
-    return None
+            last = f"{model}: {e!r}"[:160]
+            data._err("ai", last)
+    raise RuntimeError(last)
 
 
-def ask(market, fred, news, flow, event=None, verif=None):
+def ask(market, fred, news, flow, event=None, verif=None, cal=None, reaction=None):
     """Runs the analyst panel. Returns aggregate dict or None."""
     apikey = data.key("GEMINI_API_KEY")
     if not apikey:
         data._health("ai", None, "not connected (GEMINI_API_KEY nahi hai)")
         return None
-    prompt = build_prompt(market, fred, news, flow, event, verif)
-    with ThreadPoolExecutor(max_workers=3) as ex:
-        results = list(ex.map(lambda r: _call(r, prompt, apikey), list(ROLES)))
-    ok = [r for r in results if r]
-    if not ok:
-        data._health("ai", False, "API error (key/limit check karein)")
+    if calls_24h() >= DAILY_CAP:
+        data._health("ai", False, f"daily budget {DAILY_CAP} reached (GEMINI_DAILY_CAP)")
+        return None
+    try:
+        ok = _panel_call(build_prompt(market, fred, news, flow, event, verif, cal, reaction), apikey)
+    except Exception as e:
+        data._health("ai", False, f"{str(e)[:70]}")
         return None
     need = 2 if len(ok) >= 3 else len(ok)
     buy = [r for r in ok if r["decision"] == "BUY"]
     sell = [r for r in ok if r["decision"] == "SELL"]
-    grp, dec = ([], "NEUTRAL")
+    grp, dec = [], "NEUTRAL"
     if len(buy) >= need and len(buy) > len(sell):
         grp, dec = buy, "BUY"
     elif len(sell) >= need and len(sell) > len(buy):
         grp, dec = sell, "SELL"
     if grp:
-        conf = sum(r["confidence"] for r in grp) / len(grp) - 3 * (3 - len(ok))
+        conf = sum(r["confidence"] for r in grp) / len(grp) - 3 * max(0, 3 - len(ok))
         reason = grp[0]["reason"]
     else:
         conf, reason = 55, next((r["reason"] for r in ok if r["decision"] == "NEUTRAL"), "")
     out = {"decision": dec, "confidence": max(50, min(CONF_CAP, conf)), "reason": reason,
            "model": ok[0]["model"], "n_ok": len(ok), "ts": time.time(),
-           "votes": [{"role": r["role"], "decision": r["decision"], "confidence": r["confidence"],
-                      "reason": r["reason"]} for r in ok]}
-    data._health("ai", True, f"{len(ok)}/3 analysts: {dec}")
+           "votes": [{k: r[k] for k in ("role", "decision", "confidence", "reason")} for r in ok]}
+    data._health("ai", True, f"{len(ok)}/3 analysts {dec} · {ok[0]['model']} · {calls_24h()} calls/24h")
     return out
 
 
@@ -130,6 +209,9 @@ def combine(res, ai, verif=None):
     out["verif_note"] = ""
     out["ai_note"] = ("AI analysts: not connected (GEMINI_API_KEY daalein)" if not enabled()
                       else "AI analysts: pehle jawab ka intezar...")
+    if ai and time.time() - ai.get("ts", 0) > AI_STALE_S:
+        ai = None
+        out["ai_note"] = "AI jawab 20 min se purana hai, naya jawab aa raha hai (engine akela chal raha hai)"
     if res["decision"] == "NO DATA":
         return out
     eng, conf, eff = res["decision"], res["confidence"], res["score"]
