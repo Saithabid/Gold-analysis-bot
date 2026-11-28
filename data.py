@@ -1,12 +1,14 @@
-"""Free data collectors. No API keys needed.
-Prices: Yahoo Finance chart API first; if Yahoo blocks the server, automatic BACKUPS:
-  gold -> Kraken PAXG/USD (gold-backed token, tracks spot), others -> FRED daily series.
-Rates: FRED CSV.  News: Google News RSS.  Order flow: Kraken / Binance / OKX public APIs.
-Every fetcher writes its status into HEALTH (shown on dashboard) and errors into LAST_ERR (/status page)."""
+"""Data collectors (v4). Sources: Yahoo Finance, Twelve Data, Finnhub, FRED, Google News RSS, Kraken/Binance/OKX.
+Keys are read ONLY from environment variables (never stored in code):
+    TWELVEDATA_API_KEY, FINNHUB_API_KEY, GEMINI_API_KEY
+Every fetcher writes status to HEALTH (shown on dashboard) and errors to LAST_ERR (/status page)."""
 import csv
 import io
-from collections import Counter
+import os
+import re
+import time
 import xml.etree.ElementTree as ET
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from email.utils import parsedate_to_datetime
 from urllib.parse import quote, urlencode
@@ -20,20 +22,21 @@ UA = {
     "Accept": "application/json,text/plain,*/*",
 }
 
-SYMBOLS = {  # key -> candidate Yahoo symbols
-    "gold": ["GC=F", "XAUUSD=X"],
+SYMBOLS = {
+    "gold": ["XAUUSD=X", "GC=F"],          # spot first (matches broker), futures as backup
     "dxy": ["DX-Y.NYB", "DX=F"],
-    "us10y": ["^TNX"],
-    "us5y": ["^FVX"],
-    "us30y": ["^TYX"],
-    "us3m": ["^IRX"],
-    "wti": ["CL=F"],
-    "brent": ["BZ=F"],
+    "us10y": ["^TNX"], "us5y": ["^FVX"], "us30y": ["^TYX"], "us3m": ["^IRX"],
+    "wti": ["CL=F"], "brent": ["BZ=F"],
+    "ndx": ["^NDX", "NQ=F"],               # US100 / Nasdaq-100
+    "dji": ["^DJI", "YM=F"],               # US30 / Dow
+    "vix": ["^VIX"],
 }
-FRED_BACKUP = {  # key -> FRED series (daily, 1 day delayed) used when Yahoo is blocked
-    "dxy": "DTWEXBGS", "us10y": "DGS10", "us5y": "DGS5", "us30y": "DGS30",
-    "us3m": "DGS3MO", "wti": "DCOILWTICO", "brent": "DCOILBRENTEU",
+FRED_BACKUP = {  # daily, ~1 day delayed - used only when Yahoo is blocked
+    "dxy": "DTWEXBGS", "us10y": "DGS10", "us5y": "DGS5", "us30y": "DGS30", "us3m": "DGS3MO",
+    "wti": "DCOILWTICO", "brent": "DCOILBRENTEU", "ndx": "NASDAQ100", "dji": "DJIA", "vix": "VIXCLS",
 }
+PLANS_FAST = [("1m", "1d", 30), ("5m", "1d", 12), ("15m", "5d", 6), ("1d", "3mo", 3)]
+PLANS_STD = [("5m", "2d", 12), ("15m", "5d", 6), ("1d", "3mo", 3)]
 
 NEWS_QUERIES = {
     "Gold": "gold price OR XAUUSD OR bullion",
@@ -42,10 +45,24 @@ NEWS_QUERIES = {
     "Russia/Ukraine": "Russia Ukraine war OR Kremlin OR Kyiv",
     "USA Politics": "US sanctions OR tariffs OR White House economy",
 }
+CATS = [  # used to sort Finnhub headlines into our categories (and drop irrelevant ones)
+    ("Gold", r"\bgold\b|bullion|xau"),
+    ("Iran/Gulf", r"iran|israel|gaza|hormuz|saudi|houthi|gulf|tehran|hezbollah|yemen|red sea"),
+    ("Russia/Ukraine", r"russia|ukrain|kremlin|kyiv|putin|zelensk"),
+    ("Fed/Macro", r"\bfed\b|federal reserve|powell|inflation|\bcpi\b|jobs report|payroll|treasur|yield|rate cut|rate hike|fomc|recession|\bgdp\b|dollar"),
+    ("USA Politics", r"tariff|sanction|white house|trump|congress|shutdown|debt ceiling"),
+]
+NEWS_MAX_AGE = 48 * 3600
 
-HEALTH = {k: {"ok": None, "detail": "waiting"} for k in ("market", "fred", "news", "flow", "ai")}
+HEALTH = {k: {"ok": None, "detail": "waiting"} for k in
+          ("gold", "market", "td", "fh", "fred", "news", "flow", "ai")}
 HEALTH["ai"] = {"ok": None, "detail": "not connected"}
 LAST_ERR = {}
+_YB = {"until": 0.0}      # circuit breaker when Yahoo blocks us (429/403)
+
+
+def key(name):
+    return os.environ.get(name, "").strip()
 
 
 def _health(name, ok, detail):
@@ -56,13 +73,18 @@ def _err(name, e):
     LAST_ERR[name] = repr(e)[:200]
 
 
-# ----------------------------------------------------------------- prices
+# ------------------------------------------------------------ Yahoo prices
 def _yahoo_chart(sym, interval, rng):
+    if time.time() < _YB["until"]:
+        return None
     for host in ("query1", "query2"):
         try:
-            r = requests.get(
-                f"https://{host}.finance.yahoo.com/v8/finance/chart/{quote(sym)}",
-                params={"interval": interval, "range": rng}, headers=UA, timeout=10)
+            r = requests.get(f"https://{host}.finance.yahoo.com/v8/finance/chart/{quote(sym)}",
+                             params={"interval": interval, "range": rng}, headers=UA, timeout=7)
+            if r.status_code in (429, 403):
+                _YB["until"] = time.time() + 90
+                _err("yahoo", f"{sym}: HTTP {r.status_code} (blocked, backup sources in use)")
+                return None
             r.raise_for_status()
             res = r.json()["chart"]["result"][0]
             closes = res["indicators"]["quote"][0]["close"]
@@ -72,12 +94,11 @@ def _yahoo_chart(sym, interval, rng):
                 return s
         except Exception as e:
             _err("yahoo", f"{sym}: {e!r}")
-            continue
     return None
 
 
-def _yahoo_series(sym):
-    for interval, rng, need in (("15m", "5d", 6), ("1d", "3mo", 3)):
+def _yahoo_series(sym, plans):
+    for interval, rng, need in plans:
         s = _yahoo_chart(sym, interval, rng)
         if s is not None and len(s) >= need:
             return s
@@ -86,7 +107,7 @@ def _yahoo_series(sym):
 
 def _kraken_gold():
     r = requests.get("https://api.kraken.com/0/public/OHLC",
-                     params={"pair": "PAXGUSD", "interval": 15}, headers=UA, timeout=12).json()
+                     params={"pair": "PAXGUSD", "interval": 1}, headers=UA, timeout=10).json()
     res = r["result"]
     rows = res[next(k for k in res if k != "last")]
     return pd.Series([float(x[4]) for x in rows],
@@ -104,45 +125,126 @@ def _stats(s, src):
     last_ts = s.index[-1]
     last = float(s.iloc[-1])
 
-    def at(hours):
-        prev = s[s.index <= last_ts - pd.Timedelta(hours=hours)]
+    def at(minutes):
+        prev = s[s.index <= last_ts - pd.Timedelta(minutes=minutes)]
         return float(prev.iloc[-1]) if len(prev) else float(s.iloc[0])
 
-    h1, d1 = at(1), at(24)
-    return {"last": last, "pct_1h": (last / h1 - 1) * 100 if h1 else 0.0,
-            "pct_1d": (last / d1 - 1) * 100 if d1 else 0.0, "chg_1d": last - d1,
-            "series": s, "src": src}
+    def pct(ref):
+        return (last / ref - 1) * 100 if ref else 0.0
+
+    diffs = s.index.to_series().diff().dropna()
+    bar_min = float(diffs.median().total_seconds() / 60) if len(diffs) else 1440.0
+    pct5 = chg5 = z5 = 0.0
+    if bar_min <= 5:  # intraday bars only
+        ref5 = at(5)
+        pct5, chg5 = pct(ref5), last - ref5
+        n5 = max(1, round(5 / bar_min))
+        rets = (s.pct_change(n5).dropna() * 100).iloc[-300:-1]
+        sd = float(rets.std()) if len(rets) > 20 else 0.0
+        z5 = pct5 / sd if sd > 0 else 0.0
+    d1 = at(1440)
+    return {"last": last, "pct_5m": pct5, "chg_5m": chg5, "z5": z5, "pct_15m": pct(at(15)),
+            "pct_1h": pct(at(60)), "pct_4h": pct(at(240)), "pct_1d": pct(d1), "chg_1d": last - d1,
+            "series": s, "src": src, "ts": last_ts.timestamp(), "age_s": time.time() - last_ts.timestamp()}
 
 
-def _one(key):
-    for sym in SYMBOLS[key]:
+def fetch_gold():
+    """Fast gold feed (1-minute bars). Returns stats dict or None."""
+    st = None
+    for sym in SYMBOLS["gold"]:
+        s = _yahoo_series(sym, PLANS_FAST)
+        if s is not None:
+            st = _stats(s, "Yahoo")
+            st["sym"] = sym
+            break
+    if st is None:
         try:
-            s = _yahoo_series(sym)
-            if s is not None:
-                return key, _stats(s, "Yahoo")
+            st = _stats(_kraken_gold(), "Kraken PAXG")
         except Exception as e:
-            _err("yahoo", e)
-    try:  # backups
-        if key == "gold":
-            return key, _stats(_kraken_gold(), "Kraken PAXG")
-        if key in FRED_BACKUP:
-            return key, _stats(_fred_series(FRED_BACKUP[key]), "FRED")
+            _err("backup_gold", e)
+    _health("gold", st is not None, f"{st['src']} {st['sym'] if st.get('sym') else ''}".strip() if st else "all sources failed")
+    return st
+
+
+def _one(key_):
+    for sym in SYMBOLS[key_]:
+        s = _yahoo_series(sym, PLANS_STD)
+        if s is not None:
+            st = _stats(s, "Yahoo")
+            st["sym"] = sym
+            return key_, st
+    try:
+        if key_ in FRED_BACKUP:
+            return key_, _stats(_fred_series(FRED_BACKUP[key_]), "FRED")
     except Exception as e:
-        _err("backup_" + key, e)
-    return key, None
+        _err("backup_" + key_, e)
+    return key_, None
 
 
-def fetch_market():
-    """Returns {key: {last, pct_1h, pct_1d, chg_1d, series, src} or None}."""
+def fetch_others():
+    """All non-gold market data (dollar, yields, oil, US100, US30, VIX)."""
     out = {}
     with ThreadPoolExecutor(max_workers=8) as ex:
-        for key, st in ex.map(_one, list(SYMBOLS)):
-            out[key] = st
+        for k, st in ex.map(_one, [k for k in SYMBOLS if k != "gold"]):
+            out[k] = st
     c = Counter(v["src"] for v in out.values() if v)
     ok = sum(c.values())
-    detail = f"{ok}/{len(out)} (" + ", ".join(f"{k} {n}" for k, n in c.items()) + ")" if ok else f"0/{len(out)} failed"
-    _health("market", ok > 0, detail)
+    _health("market", ok > 0, (f"{ok}/{len(out)} (" + ", ".join(f"{k} {n}" for k, n in c.items()) + ")") if ok else "failed")
     return out
+
+
+# ------------------------------------------------- gold quotes + verification
+def quote_twelvedata():
+    k = key("TWELVEDATA_API_KEY")
+    if not k:
+        _health("td", None, "no key")
+        return None
+    try:
+        r = requests.get("https://api.twelvedata.com/price", params={"symbol": "XAU/USD", "apikey": k},
+                         timeout=8).json()
+        if "price" not in r:
+            raise RuntimeError(str(r.get("message") or r)[:140])
+        _health("td", True, f"XAU/USD {float(r['price']):,.2f}")
+        return {"p": float(r["price"]), "ts": time.time()}
+    except Exception as e:
+        _err("twelvedata", e)
+        _health("td", False, "error (/status dekhein)")
+        return None
+
+
+def quote_finnhub():
+    k = key("FINNHUB_API_KEY")
+    if not k:
+        _health("fh", None, "no key")
+        return None
+    try:
+        r = requests.get("https://finnhub.io/api/v1/quote",
+                         params={"symbol": "OANDA:XAU_USD", "token": k}, timeout=8).json()
+        if not r.get("c"):
+            raise RuntimeError(str(r)[:140])
+        _health("fh", True, f"XAU_USD {float(r['c']):,.2f}")
+        return {"p": float(r["c"]), "ts": float(r.get("t") or time.time())}
+    except Exception as e:
+        _err("finnhub", e)
+        _health("fh", False, "error (/status dekhein)")
+        return None
+
+
+def verify_gold(quotes):
+    """Cross-check gold spot from independent sources. status: verified / single / conflict / none."""
+    now = time.time()
+    items = [(n, q) for n, q in quotes.items() if q and n in ("Yahoo", "TwelveData", "Finnhub")]
+    if not items:
+        return {"status": "none", "price": None, "sources": [], "spread": 0.0}
+    fresh = [(n, q) for n, q in items if now - q["ts"] <= 1200]
+    use = fresh or items  # all stale = market closed, compare anyway
+    prices = sorted(q["p"] for _, q in use)
+    med = prices[len(prices) // 2] if len(prices) % 2 else (prices[len(prices) // 2 - 1] + prices[len(prices) // 2]) / 2
+    spread = prices[-1] - prices[0]
+    tol = max(2.0, med * 0.0008)
+    srcs = [{"name": n, "p": q["p"], "ok": abs(q["p"] - med) <= tol} for n, q in use]
+    status = "single" if len(use) == 1 else "verified" if spread <= tol else "conflict"
+    return {"status": status, "price": med, "sources": srcs, "spread": spread, "tol": tol}
 
 
 # ------------------------------------------------------------------- FRED
@@ -154,11 +256,9 @@ def _fred(series_id):
 
 
 def fetch_fred():
-    """Fed funds rate (DFF) and 10Y real yield (DFII10)."""
     out = {"fedfunds": None, "real10": None}
     try:
-        v = _fred("DFF")
-        out["fedfunds"] = {"last": v[-1]}
+        out["fedfunds"] = {"last": _fred("DFF")[-1]}
     except Exception as e:
         _err("fred", e)
     try:
@@ -172,45 +272,81 @@ def fetch_fred():
 
 
 # ------------------------------------------------------------------- news
-def _news_one(item, per_query=12):
+def classify(title):
+    for name, pat in CATS:
+        if re.search(pat, title, re.I):
+            return name
+    return None
+
+
+def _news_google(item, per_query=15):
     cat, q = item
     try:
         url = "https://news.google.com/rss/search?" + urlencode(
-            {"q": q + " when:1d", "hl": "en-US", "gl": "US", "ceid": "US:en"})
+            {"q": q + " when:2d", "hl": "en-US", "gl": "US", "ceid": "US:en"})
         r = requests.get(url, headers=UA, timeout=15)
         r.raise_for_status()
-        root = ET.fromstring(r.content)
         rows = []
-        for it in root.iter("item"):
+        for it in ET.fromstring(r.content).iter("item"):
             title = (it.findtext("title") or "").strip()
             if not title:
                 continue
+            pub = ""
+            if " - " in title:
+                title, pub = title.rsplit(" - ", 1)
             try:
                 ts = parsedate_to_datetime(it.findtext("pubDate")).timestamp()
             except Exception:
                 ts = None
-            rows.append({"cat": cat, "title": title, "link": it.findtext("link") or "#", "ts": ts})
+            rows.append({"cat": cat, "title": title, "link": it.findtext("link") or "#", "ts": ts, "src": pub})
             if len(rows) >= per_query:
                 break
-        return cat, rows
+        return rows
     except Exception as e:
         _err("news", e)
-        return cat, None
+        return None
+
+
+def _news_finnhub():
+    k = key("FINNHUB_API_KEY")
+    if not k:
+        return []
+    rows = []
+    for cat in ("general", "forex"):
+        try:
+            r = requests.get("https://finnhub.io/api/v1/news", params={"category": cat, "token": k}, timeout=10).json()
+            for x in r[:60]:
+                c = classify(x.get("headline", ""))
+                if c:
+                    rows.append({"cat": c, "title": x["headline"].strip(), "link": x.get("url") or "#",
+                                 "ts": float(x.get("datetime") or 0) or None, "src": x.get("source", "Finnhub")})
+        except Exception as e:
+            _err("finnhub_news", e)
+    return rows
 
 
 def fetch_news():
-    items, seen, fails = [], set(), 0
-    with ThreadPoolExecutor(max_workers=5) as ex:
-        for cat, rows in ex.map(_news_one, list(NEWS_QUERIES.items())):
-            if rows is None:
+    """Google News + Finnhub, last 48 hours only, de-duplicated."""
+    now, items, seen, fails = time.time(), [], set(), 0
+    batches = []
+    with ThreadPoolExecutor(max_workers=6) as ex:
+        futs = [ex.submit(_news_google, it) for it in NEWS_QUERIES.items()] + [ex.submit(_news_finnhub)]
+        for f in futs:
+            r = f.result()
+            if r is None:
                 fails += 1
+            else:
+                batches.append(r)
+    for rows in batches:
+        for r in rows:
+            sig = re.sub(r"\W+", "", r["title"].lower())[:70]
+            if sig in seen or not r.get("ts") or now - r["ts"] > NEWS_MAX_AGE:
                 continue
-            for r in rows:
-                if r["title"] in seen:
-                    continue
-                seen.add(r["title"])
-                items.append(r)
-    _health("news", len(items) > 0, f"{len(items)} headlines" + (f", {fails} feed fail" if fails else ""))
+            seen.add(sig)
+            items.append(r)
+    items.sort(key=lambda x: x["ts"], reverse=True)
+    items = items[:150]
+    _health("news", len(items) > 0, f"{len(items)} headlines (48h)" + (f", {fails} feed fail" if fails else ""))
     return items
 
 
@@ -240,20 +376,11 @@ def _flow_kraken():
 def _flow_binance():
     t = requests.get("https://api.binance.com/api/v3/aggTrades",
                      params={"symbol": "PAXGUSDT", "limit": 1000}, headers=UA, timeout=10).json()
-    buy = sum(float(x["q"]) for x in t if not x["m"])  # m=True -> taker SELL
+    buy = sum(float(x["q"]) for x in t if not x["m"])
     sell = sum(float(x["q"]) for x in t if x["m"])
     if buy + sell <= 0:
         raise ValueError("no trades")
-    imb = None
-    try:
-        d = requests.get("https://api.binance.com/api/v3/depth",
-                         params={"symbol": "PAXGUSDT", "limit": 100}, headers=UA, timeout=10).json()
-        bids = sum(float(p) * float(q) for p, q in d["bids"])
-        asks = sum(float(p) * float(q) for p, q in d["asks"])
-        imb = bids / (bids + asks) if bids + asks else None
-    except Exception:
-        pass
-    return {"source": "Binance PAXG/USDT", "buy_ratio": buy / (buy + sell), "book_imbalance": imb, "n": len(t)}
+    return {"source": "Binance PAXG/USDT", "buy_ratio": buy / (buy + sell), "book_imbalance": None, "n": len(t)}
 
 
 def _flow_okx():
@@ -267,12 +394,12 @@ def _flow_okx():
 
 
 def fetch_orderflow():
-    """Buy/sell pressure from gold-backed tokens (PAXG/XAUT) = free PROXY for gold flow."""
+    """PROXY only: gold-backed token flow. Real XAUUSD OTC flow is not available for free."""
     for fn in (_flow_kraken, _flow_binance, _flow_okx):
         try:
             res = fn()
             if res:
-                _health("flow", True, res["source"])
+                _health("flow", True, res["source"] + " (proxy)")
                 return res
         except Exception as e:
             _err("flow", e)
