@@ -15,13 +15,17 @@ BULL = {
     "drone": 0.5, "explosion": 0.7, "tension": 0.7, "conflict": 0.6, "nuclear": 0.7,
     "hormuz": 0.6, "sanction": 0.5, "tariff": 0.4, "safe haven": 1.0, "safe-haven": 1.0,
     "rate cut": 1.0, "dovish": 0.9, "weak jobs": 0.8, "recession": 0.7, "banking crisis": 0.8,
-    "central bank buying": 0.8, "gold rises": 0.8, "gold jumps": 0.8, "gold surges": 1.0,
+    "central bank buying": 0.8, "inflation cools": 0.8, "inflation eases": 0.8, "inflation slows": 0.8,
+    "cooler than expected": 0.8, "softer than expected": 0.7, "weaker than expected": 0.6, "jobs miss": 0.8,
+    "payrolls miss": 0.8, "unemployment rises": 0.7, "fed cuts": 1.0, "cuts rates": 1.0, "pause rate": 0.5, "gold rises": 0.8, "gold jumps": 0.8, "gold surges": 1.0,
     "gold climbs": 0.8, "gold hits record": 1.0, "record high": 0.5,
 }
 BEAR = {
     "ceasefire": -0.8, "truce": -0.8, "peace deal": -0.9, "peace talks": -0.6, "de-escalat": -0.9,
     "rate hike": -1.0, "hawkish": -0.9, "hot inflation": -0.7, "strong jobs": -0.7,
-    "strong dollar": -0.9, "dollar rallies": -0.8, "dollar surges": -0.8, "yields rise": -0.7,
+    "inflation rises": -0.7, "inflation accelerates": -0.8, "hotter than expected": -0.8,
+    "stronger than expected": -0.6, "payrolls beat": -0.8, "jobs beat": -0.8, "unemployment falls": -0.7,
+    "raises rates": -1.0, "fed hikes": -1.0, "higher for longer": -0.8, "strong dollar": -0.9, "dollar rallies": -0.8, "dollar surges": -0.8, "yields rise": -0.7,
     "yields jump": -0.8, "gold falls": -0.8, "gold drops": -0.8, "gold slips": -0.6,
     "gold slides": -0.8, "gold tumbles": -1.0, "risk-on": -0.5,
 }
