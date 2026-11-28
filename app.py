@@ -17,13 +17,15 @@ import signal_engine
 import signal_state
 import tracker
 
-VERSION = "v4"
+VERSION = "v5"
 PKT = timezone(timedelta(hours=5))
 STATE = {"market": {}, "fred": {}, "news": [], "flow": None, "ai": None, "quotes": {}, "verif": None,
-         "event": None, "result": None, "updated": None, "seen": set()}
+         "event": None, "result": None, "updated": None, "seen": set(), "cal": [], "calstate": None}
+REPORTS = events.ReportBook()
+FAST = {"on": False}   # FAST mode = scheduled release (10 min before .. 20 min after) or a fresh shock
 LOCK = threading.Lock()
 SIG = signal_state.SignalState()
-NXT = {k: 0.0 for k in ("others", "fh", "td", "news", "flow", "fred", "ai")}
+NXT = {k: 0.0 for k in ("others", "fh", "td", "news", "flow", "fred", "ai", "cal")}
 AI_BUSY = {"v": False, "last": 0.0}
 
 
@@ -41,9 +43,10 @@ def _publish():
             res["closed"] = bool(g and g["age_s"] > 1200)
             if res["decision"] != "NO DATA":
                 ev = STATE["event"]
-                fresh = bool(ev and now - ev["ts"] < 180)
+                cs0 = STATE["calstate"]
+                fresh = bool(ev and now - ev["ts"] < 180) or bool(cs0 and cs0["mode"] == "LIVE")
                 raw, raw_conf = res["decision"], res["confidence"]
-                final = SIG.step(res["eff_score"], fresh, res["price"], now)
+                final = SIG.step(res["eff_score"], fresh, res["price"], now, FAST["on"])
                 conf, pup = signal_state.confidence_for(final, res["eff_score"], raw, raw_conf)
                 res.update(raw_decision=raw, decision=final, confidence=conf, prob_up=pup,
                            since=SIG.since, entry=SIG.entry)
@@ -67,8 +70,10 @@ def _safe(fn, *a):
 def _run_ai(reasons):
     try:
         with LOCK:
-            snap = (dict(STATE["market"]), dict(STATE["fred"]), list(STATE["news"]), STATE["flow"], STATE["verif"])
-        a = _safe(lambda: ai.ask(snap[0], snap[1], snap[2], snap[3], reasons, snap[4]))
+            snap = (dict(STATE["market"]), dict(STATE["fred"]), list(STATE["news"]), STATE["flow"], STATE["verif"],
+                    STATE["calstate"])
+        reaction = _reaction(snap[5], snap[0].get("gold"))
+        a = _safe(lambda: ai.ask(snap[0], snap[1], snap[2], snap[3], reasons, snap[4], snap[5], reaction))
         if a:
             with LOCK:
                 STATE["ai"] = a
@@ -79,6 +84,16 @@ def _run_ai(reasons):
         AI_BUSY["v"] = False
 
 
+def _reaction(cs, g):
+    """How far gold has moved since the current scheduled release."""
+    if not cs or not cs.get("current") or not g:
+        return None
+    r = REPORTS.rows.get(cs["current"]["key"])
+    if not r or not r.get("base"):
+        return None
+    return {"move_pct": (g["last"] / r["base"] - 1) * 100}
+
+
 def trigger_ai(reasons=None):
     if AI_BUSY["v"]:
         return
@@ -86,85 +101,140 @@ def trigger_ai(reasons=None):
     threading.Thread(target=_run_ai, args=(reasons,), daemon=True).start()
 
 
-def refresh_loop():
-    first_news = True
-    while True:
-        t0 = time.time()
-        g = _safe(data.fetch_gold)
-        if g:
-            with LOCK:
-                STATE["market"]["gold"] = g
-                if g["src"] == "Yahoo":
-                    STATE["quotes"]["Yahoo"] = {"p": g["last"], "ts": g["ts"]}
-                else:
-                    STATE["quotes"].pop("Yahoo", None)
-        now = time.time()
-        if now >= NXT["others"]:
-            o = _safe(data.fetch_others)
-            if o:
-                with LOCK:
-                    for k, v in o.items():
-                        if v:
-                            STATE["market"][k] = v
-            NXT["others"] = now + 60
-        if now >= NXT["fh"]:
-            q = _safe(data.quote_finnhub)
-            with LOCK:
-                if q:
-                    STATE["quotes"]["Finnhub"] = q
-                else:
-                    STATE["quotes"].pop("Finnhub", None)
-            NXT["fh"] = now + 15
-        if now >= NXT["td"]:
-            q = _safe(data.quote_twelvedata)
-            with LOCK:
-                if q:
-                    STATE["quotes"]["TwelveData"] = q
-                else:
-                    STATE["quotes"].pop("TwelveData", None)
-            NXT["td"] = now + 180        # free plan: 800 calls/day
-        if now >= NXT["flow"]:
-            fl = _safe(data.fetch_orderflow)
-            with LOCK:
-                STATE["flow"] = fl
-            NXT["flow"] = now + 60
-        if now >= NXT["news"]:
-            n = _safe(data.fetch_news)
-            if n:
-                with LOCK:
-                    STATE["news"] = n
-                    if first_news:
-                        STATE["seen"].update(x["title"][:70] for x in n)  # don't treat old headlines as breaking
-                first_news = False
-                NXT["news"] = now + 120
-            else:
-                NXT["news"] = now + 45
-        if now >= NXT["fred"]:
-            fr = _safe(data.fetch_fred)
-            if fr and any(fr.values()):
-                with LOCK:
-                    STATE["fred"] = fr
-                NXT["fred"] = now + 6 * 3600
-            else:
-                NXT["fred"] = now + 300
+START = time.time()
+FIRST = {"news": True}
 
+
+def iv(normal, fast):
+    return lambda: fast if FAST["on"] else normal
+
+
+def _worker(name, interval, fn):
+    """Each data source runs in its OWN thread, so one slow/blocked source can never freeze the others."""
+    def run():
+        while True:
+            t0 = time.time()
+            try:
+                fn()
+            except Exception as e:
+                print(name, "error:", repr(e))
+            every = interval() if callable(interval) else interval
+            time.sleep(max(1, every - (time.time() - t0)))
+    threading.Thread(target=run, daemon=True, name=name).start()
+
+
+def job_gold():
+    g = data.fetch_gold()
+    if g:
         with LOCK:
-            evs = events.detect(STATE["market"], STATE["news"], STATE["seen"], now)
-            if evs:
-                STATE["event"] = {"ts": now, "reasons": evs[:3]}
-        _publish()
+            STATE["market"]["gold"] = g
+            if g["src"] == "Yahoo":
+                STATE["quotes"]["Yahoo"] = {"p": g["last"], "ts": g["ts"]}
+            else:
+                STATE["quotes"].pop("Yahoo", None)
 
-        if ai.enabled() and STATE["news"]:
-            urgent = bool(evs) and time.time() - AI_BUSY["last"] >= 45
-            if time.time() >= NXT["ai"] or urgent:
-                NXT["ai"] = time.time() + 300
-                trigger_ai(evs[:3] if evs else None)
 
-        time.sleep(max(3, 15 - (time.time() - t0)))
+def job_others():
+    o = data.fetch_others()
+    if o:
+        with LOCK:
+            for k, v in o.items():
+                if v:
+                    STATE["market"][k] = v
+
+
+def _store_quote(name, q):
+    with LOCK:
+        if q:
+            STATE["quotes"][name] = q
+        else:
+            STATE["quotes"].pop(name, None)
+
+
+def job_finnhub():
+    _store_quote("Finnhub", data.quote_finnhub())
+
+
+def job_twelve():
+    _store_quote("TwelveData", data.fetch_twelvedata())
+
+
+def job_flow():
+    fl = data.fetch_orderflow()
+    with LOCK:
+        STATE["flow"] = fl
+
+
+def job_news():
+    if time.time() < NXT["news"]:
+        return
+    n = data.fetch_news()
+    if n:
+        with LOCK:
+            STATE["news"] = n
+            if FIRST["news"]:  # old headlines are not "breaking"
+                STATE["seen"].update(x["title"][:70] for x in n)
+        FIRST["news"] = False
+        NXT["news"] = time.time() + (30 if FAST["on"] else 120)
+    else:
+        NXT["news"] = time.time() + 45
+
+
+def job_fred():
+    if time.time() < NXT["fred"]:
+        return
+    fr = data.fetch_fred()
+    if fr and any(fr.values()):
+        with LOCK:
+            STATE["fred"] = fr
+        NXT["fred"] = time.time() + 6 * 3600
+    else:
+        NXT["fred"] = time.time() + 300
+
+
+def job_calendar():
+    if time.time() < NXT["cal"]:
+        return
+    ev = data.fetch_calendar()
+    if ev is not None:
+        with LOCK:
+            STATE["cal"] = ev
+        NXT["cal"] = time.time() + 1800   # the free feed rate-limits: max 1 call / 30 min
+    else:
+        NXT["cal"] = time.time() + 600
+
+
+def job_engine():
+    now = time.time()
+    with LOCK:
+        cal = list(STATE["cal"])
+    cs = events.calendar_state(cal, now)
+    with LOCK:
+        STATE["calstate"] = cs
+        evs = events.detect(STATE["market"], STATE["news"], STATE["seen"], now, FAST["on"])
+        if evs:
+            STATE["event"] = {"ts": now, "reasons": evs[:3]}
+        ev, ai_view, g = STATE["event"], STATE["ai"], STATE["market"].get("gold")
+    FAST["on"] = cs["mode"] != "NORMAL" or bool(ev and now - ev["ts"] < 300)
+    REPORTS.update(cal, g, now, ai_view["reason"] if ai_view and now - ai_view["ts"] < 900 else "")
+    _publish()
+    if ai.enabled() and STATE["news"]:
+        gap = now - AI_BUSY["last"]
+        run = now >= NXT["ai"]                                              # normal 5-minute cycle
+        run = run or (bool(evs) and gap >= (20 if FAST["on"] else 45))      # shock / breaking headline
+        run = run or (cs["mode"] == "LIVE" and gap >= 25)                   # every 25s while a release is live
+        run = run or (cs["mode"] == "PRE" and cs["current"]["ts"] - now <= 90 and gap >= 60)  # baseline before it
+        if run:
+            NXT["ai"] = now + 300
+            trigger_ai(evs[:3] if evs else None)
 
 
 if not os.environ.get("GOLD_NO_THREAD"):
-    threading.Thread(target=refresh_loop, daemon=True).start()
+    for _n, _iv, _fn in (("gold", iv(15, 5), job_gold), ("others", iv(60, 15), job_others),
+                         ("finnhub", iv(15, 5), job_finnhub), ("twelve", iv(180, 60), job_twelve),
+                         ("flow", iv(60, 20), job_flow), ("news", iv(15, 10), job_news), ("fred", 60, job_fred),
+                         ("calendar", 60, job_calendar), ("engine", iv(5, 2), job_engine)):
+        _worker(_n, _iv, _fn)
 
 # ------------------------------------------------------------------- styling
 CSS = """
@@ -284,10 +354,10 @@ app.layout = html.Div([
 ])
 
 # ------------------------------------------------------------------- helpers
-CAT_COLORS = {"Gold": "#f5b301", "Fed/Macro": "#38bdf8", "Iran/Gulf": "#fb923c",
+CAT_COLORS = {"India/Nifty": "#f472b6", "Gold": "#f5b301", "Fed/Macro": "#38bdf8", "Iran/Gulf": "#fb923c",
               "Russia/Ukraine": "#a78bfa", "USA Politics": "#2dd4bf"}
 HEALTH_LABELS = [("gold", "Gold feed"), ("td", "TwelveData"), ("fh", "Finnhub"), ("market", "Market data"),
-                 ("news", "News"), ("fred", "Fed"), ("flow", "Order flow"), ("ai", "AI analysts")]
+                 ("news", "News"), ("fred", "Fed"), ("cal", "Calendar"), ("flow", "Order flow"), ("ai", "AI analysts")]
 
 
 def _cls(v, eps=0.005):
@@ -395,9 +465,9 @@ def verif_chips(v):
     return chips
 
 
-def hero(res, g, verif, ev):
+def hero(res, g, verif, ev, cs=None):
     if not res or res["decision"] == "NO DATA":
-        msg = "Data load ho raha hai..." if not res else "Abhi data nahi mil raha"
+        msg = "Data load ho raha hai..." if (not res or time.time() - START < 150) else "Abhi data nahi mil raha"
         return html.Div([html.Div("GOLD (XAUUSD) SIGNAL", className="hero-tag"),
                          html.Div("WAIT", className="hero-big"),
                          html.Div(msg + " Neeche status dekhein.", className="hero-sub")], className="hero nodata")
@@ -420,9 +490,21 @@ def hero(res, g, verif, ev):
     }[dec]
     if res.get("agreement") == "conflict":
         sub = "AI analysts aur engine mein ikhtilaf hai, wait karein"
+    elif dec in ("BUY", "SELL") and conf < 60:
+        sub += " (kamzor signal, ehtiyat karein)"
     if res.get("verif_note"):
         sub = res["verif_note"]
     kids = []
+    if cs and cs.get("mode") in ("PRE", "LIVE") and cs.get("current"):
+        e, dt = cs["current"], cs["current"]["ts"] - time.time()
+        fc = f"forecast {e['forecast'] or '-'} · previous {e['previous'] or '-'}"
+        if cs["mode"] == "PRE":
+            txt = f"⏰ {e['title']} ({e['impact']}) {int(dt // 60):02d}:{int(dt % 60):02d} baad · {fc} · FAST MODE ON"
+        else:
+            rr = REPORTS.rows.get(e["key"])
+            mv = f" · gold {(g['last'] / rr['base'] - 1) * 100:+.2f}% since release" if rr and rr.get("base") and g else ""
+            txt = f"🔴 LIVE: {e['title']} {int(-dt) // 60}m {int(-dt) % 60}s pehle aaya · {fc}{mv} · FAST MODE ON"
+        kids.append(html.Div(txt, className="banner"))
     if ev:
         kids.append(html.Div("⚡ HALCHAL: " + " | ".join(ev["reasons"]) + f" ({ago(ev['ts'])} ago)", className="banner"))
     kids.append(html.Div([html.Div("GOLD (XAUUSD) SIGNAL", className="hero-tag"), px], className="hero-top"))
@@ -457,6 +539,42 @@ def hero(res, g, verif, ev):
     kids.append(html.Div(verif_chips(verif), className="chips"))
     kids.append(html.Div(res.get("ai_note", ""), className="ainote"))
     return html.Div(kids, className=f"hero {cls}")
+
+
+def cal_card(cs):
+    rows = []
+    for e in (cs["next"][:5] if cs else []):
+        mins = (e["ts"] - time.time()) / 60
+        left = f"{int(mins // 60)}h {int(mins % 60)}m" if mins >= 60 else f"{int(mins)}m"
+        t = datetime.fromtimestamp(e["ts"], PKT).strftime("%a %d %b %H:%M")
+        rows.append(html.Div([
+            html.Div([html.Span(e["impact"], className="pill " + ("down" if e["impact"] == "High" else "flat")),
+                      html.Span(f"{t} PKT · {left} baad")], className="nmeta"),
+            html.Div(f"{e['title']} · forecast {e['forecast'] or '-'} / previous {e['previous'] or '-'}",
+                     style={"fontSize": "14px", "fontWeight": "500"})], className="nitem"))
+    if not rows:
+        rows = [html.Div("Calendar abhi load nahi hua (neeche Calendar chip dekhein). Breaking-news triggers phir bhi chalte hain.",
+                         className="small")]
+    return html.Div([html.H3("Upcoming US data (PKT): FAST mode 10 min pehle shuru"), *rows,
+                     html.Div("CPI, PPI, FOMC, jobs, inflation, interest rate: in par dashboard 10 min pehle tez ho jata hai aur "
+                              "release ke baad har 25 second mein AI tajziya karta hai.", className="small")], className="card")
+
+
+def report_card():
+    rows = []
+    for r in REPORTS.recent(4):
+        fm = lambda v: "⏳" if v is None else f"{v:+.2f}%"
+        t = datetime.fromtimestamp(r["ts"], PKT).strftime("%d %b %H:%M")
+        rows.append(html.Div([
+            html.Div([html.Span(f"{t} PKT"), html.Span(f"1m {fm(r['m1'])}", className="chip"),
+                      html.Span(f"5m {fm(r['m5'])}", className="chip"), html.Span(f"15m {fm(r['m15'])}", className="chip")],
+                     className="nmeta"),
+            html.Div(f"{r['title']} (forecast {r['forecast'] or '-'} / previous {r['previous'] or '-'})",
+                     style={"fontSize": "14px", "fontWeight": "600"}),
+            html.Div(("AI: " + r["reason"]) if r["reason"] else "", className="small")], className="nitem"))
+    if not rows:
+        return None
+    return html.Div([html.H3("Event report: release ke baad gold ne kya kiya"), *rows], className="card")
 
 
 def record_card():
@@ -501,6 +619,7 @@ def build(expanded=False):
         st = dict(STATE)
     res, mk, fr, fl, verif = st["result"], st["market"], st["fred"], st["flow"], st["verif"]
     ev = st["event"] if st["event"] and time.time() - st["event"]["ts"] < 600 else None
+    cs = st["calstate"]
     top = topbar(st["updated"])
     foot = html.Div("Sirf information/educational maqsad ke liye, financial advice nahi. Signal 100% sahi nahi hota. "
                     "Hamesha stop-loss use karein.", className="foot")
@@ -534,7 +653,7 @@ def build(expanded=False):
     if d:
         tiles.append(tile("Dollar DXY" if d["src"] != "FRED" else "USD index*", f"{d['last']:.2f}", f"{d['pct_1d']:+.2f}%", d["pct_1d"],
                           0 if abs(d["pct_1d"]) < 0.05 else -d["pct_1d"], srcline(d)))
-    for k, label in (("ndx", "US100 · Nasdaq-100"), ("dji", "US30 · Dow Jones")):
+    for k, label in (("ndx", "US100 · Nasdaq-100"), ("dji", "US30 · Dow Jones"), ("nifty", "NIFTY 50 (India)")):
         x = mk.get(k)
         if x:
             tiles.append(tile(label, f"{x['last']:,.1f}", f"{x['pct_1d']:+.2f}%", x["pct_1d"], src=srcline(x)))
@@ -573,8 +692,8 @@ def build(expanded=False):
         ], className="frow"))
     factors = html.Div([html.H3("Why this signal"), *rows], className="card")
 
-    left = [hero(res, g, verif, ev), meter, flow]
-    right = [c for c in (chart, factors, record_card()) if c is not None]
+    left = [hero(res, g, verif, ev, cs), meter, flow]
+    right = [c for c in (chart, cal_card(cs), report_card(), factors, record_card()) if c is not None]
     root = [top, html.Div([html.Div(left, className="col"), html.Div(right, className="col")], className="cols"),
             html.H3("Market data (original sources)", style={"margin": "18px 4px 10px", "fontSize": "12px", "letterSpacing": "1.4px",
                                                            "color": "#94a3b8", "textTransform": "uppercase"}),
@@ -589,25 +708,28 @@ def status():
     """Open  https://<your-app>.onrender.com/status  to see what works and the last errors (no secrets shown)."""
     from flask import jsonify
     with LOCK:
-        res, upd, ev, verif = STATE["result"], STATE["updated"], STATE["event"], STATE["verif"]
+        res, upd, ev, verif, cs = STATE["result"], STATE["updated"], STATE["event"], STATE["verif"], STATE["calstate"]
     return jsonify(version=VERSION, updated=str(upd), decision=res["decision"] if res else None,
                    confidence=round(res["confidence"], 1) if res else None,
                    raw_decision=res.get("raw_decision") if res else None,
-                   agreement=res.get("agreement") if res else None, price_check=verif, last_event=ev,
+                   agreement=res.get("agreement") if res else None, price_check=verif, last_event=ev, fast_mode=FAST["on"], ai_calls_24h=ai.calls_24h(),
+                   calendar={"mode": cs["mode"], "next": [{"title": e["title"], "in_min": round((e["ts"] - time.time()) / 60)}
+                                                         for e in cs["next"][:4]]} if cs else None,
                    keys_set={"gemini": ai.enabled(), "twelvedata": bool(data.key("TWELVEDATA_API_KEY")),
                              "finnhub": bool(data.key("FINNHUB_API_KEY"))},
-                   health=data.HEALTH, last_errors=data.LAST_ERR)
+                   health=data.HEALTH, last_errors=data.LAST_ERR, uptime_s=int(time.time() - START),
+                   threads=sorted(t.name for t in threading.enumerate() if t.daemon))
 
 
 @app.callback(Output("root", "children"), Output("news-list", "children"), Output("news-toggle", "children"),
-              Output("news-toggle", "className"), Output("root2", "children"),
+              Output("news-toggle", "className"), Output("root2", "children"), Output("tick", "interval"),
               Input("tick", "n_intervals"), Input("boot", "n_intervals"), Input("news-toggle", "n_clicks"))
 def update(_t, _b, clicks):
     try:
-        return build(bool((clicks or 0) % 2))
+        return (*build(bool((clicks or 0) % 2)), 5_000 if FAST["on"] else 15_000)
     except Exception as e:  # never show a blank page
         print("build error:", repr(e))
-        return [topbar(None), html.Div(f"Display error: {e}", className="card")], [], "See more", "btn hide", [health_strip()]
+        return [topbar(None), html.Div(f"Display error: {e}", className="card")], [], "See more", "btn hide", [health_strip()], 15_000
 
 
 if __name__ == "__main__":
