@@ -30,6 +30,7 @@ SYMBOLS = {
     "ndx": ["^NDX", "NQ=F"],               # US100 / Nasdaq-100
     "dji": ["^DJI", "YM=F"],               # US30 / Dow
     "vix": ["^VIX"],
+    "nifty": ["^NSEI"],                    # India Nifty 50
 }
 FRED_BACKUP = {  # daily, ~1 day delayed - used only when Yahoo is blocked
     "dxy": "DTWEXBGS", "us10y": "DGS10", "us5y": "DGS5", "us30y": "DGS30", "us3m": "DGS3MO",
@@ -40,25 +41,27 @@ PLANS_STD = [("5m", "2d", 12), ("15m", "5d", 6), ("1d", "3mo", 3)]
 
 NEWS_QUERIES = {
     "Gold": "gold price OR XAUUSD OR bullion",
-    "Fed/Macro": "Federal Reserve OR inflation OR US jobs report OR Treasury yields",
+    "Fed/Macro": "Federal Reserve OR FOMC OR CPI OR PPI OR inflation OR nonfarm payrolls OR jobs report OR interest rate OR Treasury yields",
     "Iran/Gulf": "Iran OR Israel OR Gaza OR Hormuz OR Saudi OR Houthi",
     "Russia/Ukraine": "Russia Ukraine war OR Kremlin OR Kyiv",
     "USA Politics": "US sanctions OR tariffs OR White House economy",
+    "India/Nifty": "Nifty OR Sensex OR RBI repo rate",
 }
 CATS = [  # used to sort Finnhub headlines into our categories (and drop irrelevant ones)
     ("Gold", r"\bgold\b|bullion|xau"),
     ("Iran/Gulf", r"iran|israel|gaza|hormuz|saudi|houthi|gulf|tehran|hezbollah|yemen|red sea"),
     ("Russia/Ukraine", r"russia|ukrain|kremlin|kyiv|putin|zelensk"),
-    ("Fed/Macro", r"\bfed\b|federal reserve|powell|inflation|\bcpi\b|jobs report|payroll|treasur|yield|rate cut|rate hike|fomc|recession|\bgdp\b|dollar"),
+    ("Fed/Macro", r"\bfed\b|federal reserve|powell|inflation|\bcpi\b|\bppi\b|jobs report|payroll|nonfarm|unemployment|retail sales|treasur|yield|interest rate|rate cut|rate hike|fomc|recession|\bgdp\b|\bpce\b|dollar"),
+    ("India/Nifty", r"nifty|sensex|\brbi\b"),
     ("USA Politics", r"tariff|sanction|white house|trump|congress|shutdown|debt ceiling"),
 ]
 NEWS_MAX_AGE = 48 * 3600
 
 HEALTH = {k: {"ok": None, "detail": "waiting"} for k in
-          ("gold", "market", "td", "fh", "fred", "news", "flow", "ai")}
+          ("gold", "market", "td", "fh", "fred", "news", "flow", "ai", "cal")}
 HEALTH["ai"] = {"ok": None, "detail": "not connected"}
 LAST_ERR = {}
-_YB = {"until": 0.0}      # circuit breaker when Yahoo blocks us (429/403)
+_YB = {"until": 0.0, "bad": {}}   # circuit breaker: Yahoo blocked (429/403/timeout) or symbol missing (404)
 
 
 def key(name):
@@ -75,15 +78,21 @@ def _err(name, e):
 
 # ------------------------------------------------------------ Yahoo prices
 def _yahoo_chart(sym, interval, rng):
-    if time.time() < _YB["until"]:
+    now = time.time()
+    bad = f"{sym}|{interval}"
+    if now < _YB["until"] or now < _YB["bad"].get(bad, 0):
         return None
     for host in ("query1", "query2"):
         try:
             r = requests.get(f"https://{host}.finance.yahoo.com/v8/finance/chart/{quote(sym)}",
-                             params={"interval": interval, "range": rng}, headers=UA, timeout=7)
+                             params={"interval": interval, "range": rng}, headers=UA, timeout=6)
             if r.status_code in (429, 403):
                 _YB["until"] = time.time() + 90
                 _err("yahoo", f"{sym}: HTTP {r.status_code} (blocked, backup sources in use)")
+                return None
+            if r.status_code == 404:
+                _YB["bad"][bad] = time.time() + 600
+                _err("yahoo", f"{sym} {interval}: HTTP 404 (skipping 10 min)")
                 return None
             r.raise_for_status()
             res = r.json()["chart"]["result"][0]
@@ -92,6 +101,10 @@ def _yahoo_chart(sym, interval, rng):
                           dtype="float64").dropna()
             if len(s) >= 3:
                 return s
+        except (requests.Timeout, requests.ConnectionError) as e:
+            _YB["until"] = time.time() + 30
+            _err("yahoo", f"{sym}: {e!r}")
+            return None
         except Exception as e:
             _err("yahoo", f"{sym}: {e!r}")
     return None
@@ -157,6 +170,8 @@ def fetch_gold():
             st = _stats(s, "Yahoo")
             st["sym"] = sym
             break
+    if st is None and _TD["s"] is not None and time.time() - _TD["t"] < 900:
+        st = _stats(_TD["s"], "TwelveData")
     if st is None:
         try:
             st = _stats(_kraken_gold(), "Kraken PAXG")
@@ -194,22 +209,35 @@ def fetch_others():
 
 
 # ------------------------------------------------- gold quotes + verification
-def quote_twelvedata():
+_TD = {"s": None, "t": 0.0}
+
+
+def fetch_twelvedata():
+    """Twelve Data XAU/USD 1-minute series (1 credit per call; called every 3 min = 480/day of 800 free)."""
     k = key("TWELVEDATA_API_KEY")
     if not k:
         _health("td", None, "no key")
         return None
     try:
-        r = requests.get("https://api.twelvedata.com/price", params={"symbol": "XAU/USD", "apikey": k},
-                         timeout=8).json()
-        if "price" not in r:
+        r = requests.get("https://api.twelvedata.com/time_series",
+                         params={"symbol": "XAU/USD", "interval": "1min", "outputsize": 300,
+                                 "timezone": "UTC", "apikey": k}, timeout=12).json()
+        vals = r.get("values")
+        if not vals:
             raise RuntimeError(str(r.get("message") or r)[:140])
-        _health("td", True, f"XAU/USD {float(r['price']):,.2f}")
-        return {"p": float(r["price"]), "ts": time.time()}
+        vals = list(reversed(vals))  # API gives newest first
+        s = pd.Series([float(v["close"]) for v in vals],
+                      index=pd.to_datetime([v["datetime"] for v in vals], utc=True), dtype="float64")
+        _TD["s"], _TD["t"] = s, time.time()
+        _health("td", True, f"XAU/USD {s.iloc[-1]:,.2f}")
+        return {"p": float(s.iloc[-1]), "ts": s.index[-1].timestamp()}
     except Exception as e:
         _err("twelvedata", e)
         _health("td", False, "error (/status dekhein)")
         return None
+
+
+quote_twelvedata = fetch_twelvedata
 
 
 def quote_finnhub():
@@ -245,6 +273,45 @@ def verify_gold(quotes):
     srcs = [{"name": n, "p": q["p"], "ok": abs(q["p"] - med) <= tol} for n, q in use]
     status = "single" if len(use) == 1 else "verified" if spread <= tol else "conflict"
     return {"status": status, "price": med, "sources": srcs, "spread": spread, "tol": tol}
+
+
+# ------------------------------------------------------------ economic calendar
+CAL_URLS = ["https://nfs.faireconomy.media/ff_calendar_thisweek.json",
+            "https://nfs.faireconomy.media/ff_calendar_nextweek.json"]
+CAL_KEY_RE = re.compile(r"cpi|ppi|fomc|fed|powell|payroll|nonfarm|employment|unemployment|jobless|claims|gdp|pce|"
+                        r"retail sales|ism|interest rate|inflation|jolts|adp", re.I)
+_CAL = {"events": [], "t": 0.0}
+
+
+def fetch_calendar():
+    """US high-impact releases (CPI, PPI, FOMC, jobs, ...) with exact time. Free public feed, no key.
+    The feed rate-limits hard, so call it at most every ~30 min."""
+    events, ok_any = [], False
+    for url in CAL_URLS:
+        try:
+            r = requests.get(url, headers=UA, timeout=12)
+            if r.status_code == 404:      # next week's file is published later
+                continue
+            r.raise_for_status()
+            ok_any = True
+            for x in r.json():
+                title, country, impact = x.get("title", ""), x.get("country", ""), x.get("impact", "")
+                if country != "USD":
+                    continue
+                if impact != "High" and not (impact == "Medium" and CAL_KEY_RE.search(title)):
+                    continue
+                ts = pd.Timestamp(x["date"]).timestamp()
+                events.append({"title": title, "impact": impact, "ts": ts, "key": f"{title}|{int(ts)}",
+                               "forecast": x.get("forecast") or "", "previous": x.get("previous") or ""})
+        except Exception as e:
+            _err("calendar", e)
+    if ok_any:
+        events.sort(key=lambda e: e["ts"])
+        _CAL["events"], _CAL["t"] = events, time.time()
+        _health("cal", True, f"{len(events)} US events (this+next week)")
+    else:
+        _health("cal", False, "calendar unreachable (news-based triggers still work)")
+    return _CAL["events"] if ok_any else None
 
 
 # ------------------------------------------------------------------- FRED
