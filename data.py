@@ -318,6 +318,11 @@ def verify_gold(quotes, closed=False):
     mid = len(prices) // 2
     med = prices[mid] if len(prices) % 2 else (prices[mid - 1] + prices[mid]) / 2
     tol = max(2.0, med * 0.0008)
+    if closed:
+        tol = max(tol, 8.0)       # no trading: each source froze at a slightly different last tick (seen: $5 apart)
+    else:
+        gap = max(q["ts"] for _, q in use) - min(q["ts"] for _, q in use)
+        tol += min(6.0, 0.04 * max(0.0, gap))   # a quote that is 2 min older can legitimately differ by a few $ in a fast move
     best = []
     for _, q0 in use:                       # largest group of sources within tol of each other
         grp = [(n, q) for n, q in use if abs(q["p"] - q0["p"]) <= tol]
