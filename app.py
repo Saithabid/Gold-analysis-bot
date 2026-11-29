@@ -44,14 +44,15 @@ PUB = {"ts": 0.0, "err": "", "n": 0}   # last successful publish / last error (s
 def _publish():
     try:
         now = time.time()
+        closed_now = not data.gold_market_open(now)
         with LOCK:
-            verif = data.verify_gold(dict(STATE["quotes"]))
+            verif = data.verify_gold(dict(STATE["quotes"]), closed_now)
             STATE["verif"] = verif
             res = signal_engine.compute(STATE["market"], STATE["fred"], STATE["news"], STATE["flow"])
             res = ai.combine(res, STATE["ai"], verif)
             g = STATE["market"].get("gold")
             res["price"] = verif["price"] or (g["last"] if g else None)
-            res["closed"] = not data.gold_market_open(now)          # weekend / Friday-close rule, independent of feeds
+            res["closed"] = closed_now                              # weekend / Friday-close rule, independent of feeds
             ages = [now - q["ts"] for q in STATE["quotes"].values() if q and q.get("ts")] + ([g["age_s"]] if g else [])
             res["stale"] = bool(ages) and min(ages) > 1200 and not res["closed"]   # market should be open but data is old
             if res["closed"] and res["decision"] != "NO DATA":
@@ -130,7 +131,7 @@ def iv(normal, fast):
 
 
 WSTAT = {}
-WLIMIT = {"engine": 45, "gold": 60, "others": 120, "finnhub": 45, "twelve": 60, "swiss": 45, "goldapi": 45,
+WLIMIT = {"engine": 45, "gold": 60, "others": 120, "twelve": 60, "swiss": 45,
           "flow": 60, "news": 120, "fred": 90, "calendar": 90}
 
 
@@ -160,6 +161,9 @@ def _spawn(name):
 def _worker(name, interval, fn):
     """Each data source runs in its OWN thread, so one slow/blocked source can never freeze the others.
     The watchdog restarts any worker that hangs or dies."""
+    old = WSTAT.get(name)
+    if old:
+        old["gen"] += 1                 # a leftover thread of the same name stops itself after its current run
     WSTAT[name] = {"fn": fn, "interval": interval, "gen": 0, "runs": 0, "start": 0.0, "end": 0.0,
                    "ok": None, "err": "", "restarts": 0}
     _spawn(name)
@@ -213,16 +217,8 @@ def _store_quote(name, q):
             STATE["quotes"].pop(name, None)
 
 
-def job_finnhub():
-    _store_quote("Finnhub", data.quote_finnhub())
-
-
 def job_swiss():
     _store_quote("Swissquote", data.quote_swissquote())
-
-
-def job_goldapi():
-    _store_quote("GoldAPI", data.quote_goldapi())
 
 
 def job_twelve():
@@ -299,14 +295,43 @@ def job_engine():
             trigger_ai(evs[:3] if evs else None)
 
 
-if not os.environ.get("GOLD_NO_THREAD"):
-    for _n, _iv, _fn in (("gold", iv(15, 5), job_gold), ("others", iv(60, 15), job_others),
-                         ("finnhub", iv(15, 5), job_finnhub), ("twelve", iv(180, 60), job_twelve),
-                         ("swiss", iv(20, 8), job_swiss), ("goldapi", iv(30, 12), job_goldapi),
-                         ("flow", iv(60, 20), job_flow), ("news", iv(15, 10), job_news), ("fred", 60, job_fred),
-                         ("calendar", 60, job_calendar), ("engine", iv(5, 2), job_engine)):
-        _worker(_n, _iv, _fn)
-    threading.Thread(target=watchdog, daemon=True, name="watchdog").start()
+WORKERS = (("gold", iv(15, 5), job_gold), ("others", iv(60, 15), job_others),
+           ("twelve", iv(120, 60), job_twelve), ("swiss", iv(20, 8), job_swiss),
+           ("flow", iv(60, 20), job_flow), ("news", iv(15, 10), job_news), ("fred", 60, job_fred),
+           ("calendar", 60, job_calendar), ("engine", iv(5, 2), job_engine))
+BOOT = {"pid": None, "wd": None, "lock": threading.Lock()}
+
+
+def ensure_workers():
+    """Start the background threads in THIS process; safe to call any number of times (it is called on every request).
+    Needed because gunicorn can fork AFTER the app was imported (--preload, or the master process importing the app):
+    threads do not survive a fork, so the child would show frozen data and never run Gemini. If the process id changed,
+    or the watchdog thread is gone, everything is started again. Locks are re-created too (a lock held by a thread
+    that no longer exists in the child would block the page forever)."""
+    global LOCK
+    if os.environ.get("GOLD_NO_THREAD"):
+        return False
+    wd = BOOT["wd"]
+    if BOOT["pid"] == os.getpid() and wd is not None and wd.is_alive():
+        return False
+    with BOOT["lock"]:
+        wd = BOOT["wd"]
+        if BOOT["pid"] == os.getpid() and wd is not None and wd.is_alive():
+            return False
+        if BOOT["pid"] is not None and BOOT["pid"] != os.getpid():     # we are a forked child
+            LOCK = threading.Lock()
+            AI_BUSY["v"] = False
+            WSTAT.clear()
+        BOOT["pid"] = os.getpid()
+        for n, iv_, fn in WORKERS:
+            _worker(n, iv_, fn)
+        BOOT["wd"] = threading.Thread(target=watchdog, daemon=True, name="watchdog")
+        BOOT["wd"].start()
+        print("workers started, pid", os.getpid())
+        return True
+
+
+ensure_workers()
 
 # ------------------------------------------------------------------- styling
 CSS = """
@@ -406,6 +431,13 @@ color:#e8ecf8;font-family:Inter,system-ui,-apple-system,"Segoe UI",Roboto,sans-s
 app = Dash(__name__, title="Gold Pulse", update_title=None,
            meta_tags=[{"name": "viewport", "content": "width=device-width, initial-scale=1"}])
 server = app.server
+
+
+@server.before_request
+def _keep_workers_alive():
+    ensure_workers()          # no-op when the threads of this process are already running
+
+
 app.index_string = (
     "<!DOCTYPE html><html><head>{%metas%}<title>{%title%}</title>{%favicon%}{%css%}"
     '<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap" rel="stylesheet">'
@@ -428,7 +460,7 @@ app.layout = html.Div([
 # ------------------------------------------------------------------- helpers
 CAT_COLORS = {"India/Nifty": "#f472b6", "Gold": "#f5b301", "Fed/Macro": "#38bdf8", "Iran/Gulf": "#fb923c",
               "Russia/Ukraine": "#a78bfa", "USA Politics": "#2dd4bf"}
-HEALTH_LABELS = [("gold", "Gold feed"), ("td", "TwelveData"), ("sq", "Swissquote"), ("ga", "GoldAPI"), ("fh", "Finnhub"), ("market", "Market data"),
+HEALTH_LABELS = [("gold", "Gold feed"), ("td", "TwelveData"), ("sq", "Swissquote"), ("market", "Market data"),
                  ("news", "News"), ("fred", "Fed"), ("cal", "Calendar"), ("flow", "Order flow"), ("ai", "AI analysts")]
 
 
@@ -787,6 +819,7 @@ def build(expanded=False):
 def status():
     """Open  https://<your-app>.onrender.com/status  to see what works and the last errors (no secrets shown)."""
     from flask import jsonify
+    ensure_workers()
     st = snapshot()
     res, upd, ev, verif, cs = st["result"], st["updated"], st["event"], st["verif"], st["calstate"]
     now = time.time()
@@ -803,7 +836,7 @@ def status():
                                                          for e in cs["next"][:4]]} if cs else None,
                    keys_set={"gemini": ai.enabled(), "twelvedata": bool(data.key("TWELVEDATA_API_KEY")),
                              "finnhub": bool(data.key("FINNHUB_API_KEY"))},
-                   workers=workers, health=data.HEALTH, last_errors=data.LAST_ERR, uptime_s=int(now - START),
+                   pid=os.getpid(), workers=workers, health=data.HEALTH, last_errors=data.LAST_ERR, uptime_s=int(now - START),
                    threads=sorted(t.name for t in threading.enumerate() if t.daemon))
 
 
@@ -812,6 +845,7 @@ def status():
               Input("tick", "n_intervals"), Input("boot", "n_intervals"), Input("news-toggle", "n_clicks"))
 def update(_t, _b, clicks):
     try:
+        ensure_workers()
         if time.time() - PUB["ts"] > 20 and LOCK.acquire(timeout=0.5):
             LOCK.release()
             _publish()             # engine thread stalled: compute a fresh signal from the latest data right now
