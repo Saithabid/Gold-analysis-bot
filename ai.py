@@ -172,6 +172,7 @@ def ask(market, fred, news, flow, event=None, verif=None, cal=None, reaction=Non
     if not apikey:
         data._health("ai", None, "not connected (GEMINI_API_KEY nahi hai)")
         return None
+    data._health("ai", None, "analysts soch rahe hain...")
     if calls_24h() >= DAILY_CAP:
         data._health("ai", False, f"daily budget {DAILY_CAP} reached (GEMINI_DAILY_CAP)")
         return None
