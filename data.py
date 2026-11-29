@@ -58,10 +58,27 @@ CATS = [  # used to sort Finnhub headlines into our categories (and drop irrelev
 NEWS_MAX_AGE = 48 * 3600
 
 HEALTH = {k: {"ok": None, "detail": "waiting"} for k in
-          ("gold", "market", "td", "fh", "fred", "news", "flow", "ai", "cal")}
-HEALTH["ai"] = {"ok": None, "detail": "not connected"}
+          ("gold", "market", "td", "fh", "sq", "ga", "fred", "news", "flow", "ai", "cal")}
+HEALTH["ai"] = {"ok": None, "detail": "key mil gayi, pehle jawab ka intezar" if os.environ.get("GEMINI_API_KEY", "").strip()
+                else "not connected (GEMINI_API_KEY nahi hai)"}
 LAST_ERR = {}
 _YB = {"until": 0.0, "bad": {}}   # circuit breaker: Yahoo blocked (429/403/timeout) or symbol missing (404)
+
+
+def bounded_get(url, params=None, total=15.0, headers=None):
+    """requests.get with a HARD total deadline (plain timeout= only limits each socket read, so a slow
+    trickling server can hang a thread for minutes). Returns a Response-like object (status_code, text, json())."""
+    deadline = time.time() + total
+    r = requests.get(url, params=params, headers=headers or UA, timeout=(5, 6), stream=True)
+    chunks = []
+    for ch in r.iter_content(16384):
+        chunks.append(ch)
+        if time.time() > deadline:
+            r.close()
+            raise TimeoutError(f"{url[:60]}... took longer than {total:.0f}s")
+    r._content = b"".join(chunks)
+    r._content_consumed = True
+    return r
 
 
 def key(name):
@@ -128,7 +145,7 @@ def _kraken_gold():
 
 
 def _fred_series(sid):
-    r = requests.get(f"https://fred.stlouisfed.org/graph/fredgraph.csv?id={sid}", headers=UA, timeout=20)
+    r = bounded_get(f"https://fred.stlouisfed.org/graph/fredgraph.csv?id={sid}", total=20)
     r.raise_for_status()
     rows = [(d, float(v)) for d, v in list(csv.reader(io.StringIO(r.text)))[1:] if v not in (".", "")][-80:]
     return pd.Series([v for _, v in rows], index=pd.to_datetime([d for d, _ in rows], utc=True), dtype="float64")
@@ -259,64 +276,201 @@ def quote_finnhub():
 
 
 def verify_gold(quotes):
-    """Cross-check gold spot from independent sources. status: verified / single / conflict / none."""
+    """Cross-check gold SPOT from independent sources. status: verified / single / conflict / none.
+    Futures (GC=F) are NEVER used here: futures trade ~$10-25 above spot and would always look like a 'conflict'.
+    Majority rule: 2+ sources agreeing within tolerance = verified (a single outlier source is flagged, not fatal)."""
     now = time.time()
-    items = [(n, q) for n, q in quotes.items() if q and n in ("Yahoo", "TwelveData", "Finnhub")]
+    items = [(n, q) for n, q in quotes.items() if q and n in SPOT_SOURCES]
     if not items:
-        return {"status": "none", "price": None, "sources": [], "spread": 0.0}
+        return {"status": "none", "price": None, "sources": [], "spread": 0.0, "tol": 0.0}
     fresh = [(n, q) for n, q in items if now - q["ts"] <= 1200]
     use = fresh or items  # all stale = market closed, compare anyway
     prices = sorted(q["p"] for _, q in use)
-    med = prices[len(prices) // 2] if len(prices) % 2 else (prices[len(prices) // 2 - 1] + prices[len(prices) // 2]) / 2
-    spread = prices[-1] - prices[0]
+    mid = len(prices) // 2
+    med = prices[mid] if len(prices) % 2 else (prices[mid - 1] + prices[mid]) / 2
     tol = max(2.0, med * 0.0008)
-    srcs = [{"name": n, "p": q["p"], "ok": abs(q["p"] - med) <= tol} for n, q in use]
-    status = "single" if len(use) == 1 else "verified" if spread <= tol else "conflict"
-    return {"status": status, "price": med, "sources": srcs, "spread": spread, "tol": tol}
+    best = []
+    for _, q0 in use:                       # largest group of sources within tol of each other
+        grp = [(n, q) for n, q in use if abs(q["p"] - q0["p"]) <= tol]
+        if len(grp) > len(best):
+            best = grp
+    spread = max(q["p"] for _, q in use) - min(q["p"] for _, q in use)
+    if len(use) == 1:
+        status, price = "single", use[0][1]["p"]
+    elif len(best) >= 2:
+        gp = sorted(q["p"] for _, q in best)
+        price = gp[len(gp) // 2] if len(gp) % 2 else (gp[len(gp) // 2 - 1] + gp[len(gp) // 2]) / 2
+        status = "verified"
+        spread = max(gp) - min(gp)
+    else:
+        status, price = "conflict", med
+    srcs = [{"name": n, "p": q["p"], "ok": abs(q["p"] - price) <= tol} for n, q in use]
+    return {"status": status, "price": price, "sources": srcs, "spread": spread, "tol": tol}
+
+
+def gold_market_open(now=None):
+    """Spot gold hours: Sunday 6pm ET -> Friday 5pm ET (weekend = closed). Independent of any data feed."""
+    now = now or time.time()
+    try:
+        t = pd.Timestamp(now, unit="s", tz="UTC").tz_convert("America/New_York")
+    except Exception:
+        t = pd.Timestamp(now, unit="s", tz="UTC") - pd.Timedelta(hours=5)
+    wd, h = t.weekday(), t.hour + t.minute / 60
+    if wd == 5 or (wd == 4 and h >= 17) or (wd == 6 and h < 18):
+        return False
+    return True
 
 
 # ------------------------------------------------------------ economic calendar
-CAL_URLS = ["https://nfs.faireconomy.media/ff_calendar_thisweek.json",
-            "https://nfs.faireconomy.media/ff_calendar_nextweek.json"]
+CAL_HOSTS = ["https://nfs.faireconomy.media", "https://cdn-nfs.faireconomy.media"]
+CAL_FILES = ["ff_calendar_thisweek.json", "ff_calendar_nextweek.json"]
+FOMC_STATEMENT_DAYS = ["2026-12-09", "2027-01-27", "2027-03-17"]   # 2:00 pm ET decision day (Fed published schedule)
 CAL_KEY_RE = re.compile(r"cpi|ppi|fomc|fed|powell|payroll|nonfarm|employment|unemployment|jobless|claims|gdp|pce|"
                         r"retail sales|ism|interest rate|inflation|jolts|adp", re.I)
 _CAL = {"events": [], "t": 0.0}
 
 
+def _et_to_utc(date_str, hour_et):
+    """Eastern time -> UTC unix seconds (handles daylight saving)."""
+    h = int(hour_et)
+    m = int(round((hour_et - h) * 60))
+    try:
+        return pd.Timestamp(f"{date_str} {h:02d}:{m:02d}", tz="America/New_York").tz_convert("UTC").timestamp()
+    except Exception:  # no tz database: assume winter time (EST = UTC-5)
+        return pd.Timestamp(f"{date_str} {h:02d}:{m:02d}").tz_localize("UTC").timestamp() + 5 * 3600
+
+
+def static_events(now=None):
+    """Fallback when the free calendar feed is blocked: FOMC decision days and the first-Friday jobs report
+    (approximate: BLS sometimes shifts the date by a week - the live feed always overrides this)."""
+    now = now or time.time()
+    out = []
+    for ds in FOMC_STATEMENT_DAYS:
+        ts = _et_to_utc(ds, 14)
+        out.append({"title": "FOMC Rate Decision (static)", "impact": "High", "ts": ts, "key": f"fomc|{int(ts)}",
+                    "forecast": "", "previous": ""})
+    d0 = pd.Timestamp(now, unit="s", tz="UTC").tz_localize(None).normalize()
+    for m in range(0, 3):
+        first = (d0.replace(day=1) + pd.DateOffset(months=m))
+        fri = first + pd.Timedelta(days=(4 - first.weekday()) % 7)
+        ts = _et_to_utc(fri.strftime("%Y-%m-%d"), 8.5)
+        out.append({"title": "Non-Farm Payrolls (static, approx)", "impact": "High", "ts": ts,
+                    "key": f"nfp|{int(ts)}", "forecast": "", "previous": ""})
+    return [e for e in out if e["ts"] > now - 3600]
+
+
 def fetch_calendar():
     """US high-impact releases (CPI, PPI, FOMC, jobs, ...) with exact time. Free public feed, no key.
-    The feed rate-limits hard, so call it at most every ~30 min."""
-    events, ok_any = [], False
-    for url in CAL_URLS:
-        try:
-            r = requests.get(url, headers=UA, timeout=12)
-            if r.status_code == 404:      # next week's file is published later
-                continue
-            r.raise_for_status()
-            ok_any = True
-            for x in r.json():
-                title, country, impact = x.get("title", ""), x.get("country", ""), x.get("impact", "")
-                if country != "USD":
-                    continue
-                if impact != "High" and not (impact == "Medium" and CAL_KEY_RE.search(title)):
-                    continue
-                ts = pd.Timestamp(x["date"]).timestamp()
-                events.append({"title": title, "impact": impact, "ts": ts, "key": f"{title}|{int(ts)}",
-                               "forecast": x.get("forecast") or "", "previous": x.get("previous") or ""})
-        except Exception as e:
-            _err("calendar", e)
+    The feed rate-limits hard, so call it at most every ~30 min. If it is unreachable, static FOMC/NFP dates are used."""
+    events, ok_any, live_titles = [], False, set()
+    for fname in CAL_FILES:
+        got = False
+        for host in CAL_HOSTS:
+            try:
+                r = bounded_get(f"{host}/{fname}", total=12)
+                if r.status_code == 404:      # next week's file is published later
+                    got = True
+                    break
+                r.raise_for_status()
+                ok_any = got = True
+                for x in r.json():
+                    title, country, impact = x.get("title", ""), x.get("country", ""), x.get("impact", "")
+                    if country != "USD":
+                        continue
+                    if impact != "High" and not (impact == "Medium" and CAL_KEY_RE.search(title)):
+                        continue
+                    ts = pd.Timestamp(x["date"]).timestamp()
+                    events.append({"title": title, "impact": impact, "ts": ts, "key": f"{title}|{int(ts)}",
+                                   "forecast": x.get("forecast") or "", "previous": x.get("previous") or ""})
+                    live_titles.add(title)
+                break
+            except Exception as e:
+                _err("calendar", f"{host}: {e!r}")
+        if not got:
+            continue
     if ok_any:
         events.sort(key=lambda e: e["ts"])
         _CAL["events"], _CAL["t"] = events, time.time()
-        _health("cal", True, f"{len(events)} US events (this+next week)")
-    else:
-        _health("cal", False, "calendar unreachable (news-based triggers still work)")
-    return _CAL["events"] if ok_any else None
+        _health("cal", True, f"{len(events)} US events (live feed)")
+        return events
+    fb = static_events()
+    if fb:
+        fb.sort(key=lambda e: e["ts"])
+        _CAL["events"], _CAL["t"] = fb, time.time()
+        _health("cal", False, f"feed blocked, {len(fb)} static FOMC/NFP dates in use")
+        return fb
+    _health("cal", False, "calendar unreachable (news-based triggers still work)")
+    return None
+
+
+def _walk_numbers(o, key_name, out):
+    if isinstance(o, dict):
+        for k, v in o.items():
+            if k == key_name and isinstance(v, (int, float)):
+                out.append(float(v))
+            else:
+                _walk_numbers(v, key_name, out)
+    elif isinstance(o, list):
+        for v in o:
+            _walk_numbers(v, key_name, out)
+
+
+def quote_swissquote():
+    """Swissquote public bank feed: real XAU/USD spot bid/ask, no key. Median of all quoted mids."""
+    try:
+        r = bounded_get("https://forex-data-feed.swissquote.com/public-quotes/bboquotes/instrument/XAU/USD", total=10)
+        r.raise_for_status()
+        j = r.json()
+        bids, asks = [], []
+        _walk_numbers(j, "bid", bids)
+        _walk_numbers(j, "ask", asks)
+        n = min(len(bids), len(asks))
+        if n == 0:
+            raise ValueError("no bid/ask in response")
+        mids = sorted((b + a) / 2 for b, a in zip(bids[:n], asks[:n]) if 500 < b < 20000)
+        if not mids:
+            raise ValueError("bid/ask out of range")
+        p = mids[len(mids) // 2]
+        ts = time.time()
+        if isinstance(j, list) and j and isinstance(j[0], dict) and j[0].get("ts"):
+            t = float(j[0]["ts"])
+            ts = t / 1000 if t > 1e11 else t
+        _health("sq", True, f"XAU/USD {p:,.2f}")
+        return {"p": p, "ts": ts}
+    except Exception as e:
+        _err("swissquote", e)
+        _health("sq", False, "error (/status dekhein)")
+        return None
+
+
+def quote_goldapi():
+    """gold-api.com free spot price (no key)."""
+    try:
+        r = bounded_get("https://api.gold-api.com/price/XAU", total=10)
+        r.raise_for_status()
+        j = r.json()
+        p = float(j["price"])
+        if not 500 < p < 20000:
+            raise ValueError("price out of range")
+        ts = time.time()
+        try:
+            ts = pd.Timestamp(j["updatedAt"]).timestamp()
+        except Exception:
+            pass
+        _health("ga", True, f"XAU {p:,.2f}")
+        return {"p": p, "ts": ts}
+    except Exception as e:
+        _err("goldapi", e)
+        _health("ga", False, "error (/status dekhein)")
+        return None
+
+
+SPOT_SOURCES = ("TwelveData", "Finnhub", "Swissquote", "GoldAPI", "Yahoo")   # Yahoo only when it is real spot (XAUUSD=X)
 
 
 # ------------------------------------------------------------------- FRED
 def _fred(series_id):
-    r = requests.get(f"https://fred.stlouisfed.org/graph/fredgraph.csv?id={series_id}", headers=UA, timeout=20)
+    r = bounded_get(f"https://fred.stlouisfed.org/graph/fredgraph.csv?id={series_id}", total=20)
     r.raise_for_status()
     rows = list(csv.reader(io.StringIO(r.text)))[1:]
     return [float(v) for _, v in rows if v not in (".", "")]
@@ -334,7 +488,7 @@ def fetch_fred():
     except Exception as e:
         _err("fred", e)
     ok = sum(1 for v in out.values() if v)
-    _health("fred", ok > 0, f"{ok}/2 series")
+    _health("fred", ok > 0, f"{ok}/2 series" if ok else "FRED unreachable (Fed rate/real yield tile band)")
     return out
 
 
@@ -351,7 +505,7 @@ def _news_google(item, per_query=15):
     try:
         url = "https://news.google.com/rss/search?" + urlencode(
             {"q": q + " when:2d", "hl": "en-US", "gl": "US", "ceid": "US:en"})
-        r = requests.get(url, headers=UA, timeout=15)
+        r = bounded_get(url, total=15)
         r.raise_for_status()
         rows = []
         for it in ET.fromstring(r.content).iter("item"):
