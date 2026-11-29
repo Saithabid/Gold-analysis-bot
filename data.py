@@ -6,6 +6,7 @@ import csv
 import io
 import os
 import re
+import threading
 import time
 import xml.etree.ElementTree as ET
 from collections import Counter
@@ -58,20 +59,18 @@ CATS = [  # used to sort Finnhub headlines into our categories (and drop irrelev
 NEWS_MAX_AGE = 48 * 3600
 
 HEALTH = {k: {"ok": None, "detail": "waiting"} for k in
-          ("gold", "market", "td", "fh", "sq", "ga", "fred", "news", "flow", "ai", "cal")}
+          ("gold", "market", "td", "sq", "fred", "news", "flow", "ai", "cal")}
 HEALTH["ai"] = {"ok": None, "detail": "key mil gayi, pehle jawab ka intezar" if os.environ.get("GEMINI_API_KEY", "").strip()
                 else "not connected (GEMINI_API_KEY nahi hai)"}
 LAST_ERR = {}
 _YB = {"until": 0.0, "bad": {}}   # circuit breaker: Yahoo blocked (429/403/timeout) or symbol missing (404)
 
 
-def bounded_get(url, params=None, total=15.0, headers=None):
-    """requests.get with a HARD total deadline (plain timeout= only limits each socket read, so a slow
-    trickling server can hang a thread for minutes). Returns a Response-like object (status_code, text, json())."""
+def _get_inner(url, params, headers, total, read):
     deadline = time.time() + total
-    r = requests.get(url, params=params, headers=headers or UA, timeout=(5, 6), stream=True)
+    r = requests.get(url, params=params, headers=headers or UA, timeout=(5, read), stream=True)
     chunks = []
-    for ch in r.iter_content(16384):
+    for ch in r.iter_content(4096):
         chunks.append(ch)
         if time.time() > deadline:
             r.close()
@@ -79,6 +78,29 @@ def bounded_get(url, params=None, total=15.0, headers=None):
     r._content = b"".join(chunks)
     r._content_consumed = True
     return r
+
+
+def bounded_get(url, params=None, total=15.0, headers=None, read=6):
+    """requests.get with a HARD total deadline. Plain timeout= only limits each socket read, so a server that trickles
+    one byte at a time can hang a thread for minutes (even a chunk loop only checks the clock when a chunk is full).
+    The download therefore runs in a helper thread and the caller stops waiting after `total` seconds, whatever happens.
+    Returns a Response-like object (status_code, text, json(), raise_for_status())."""
+    box = {}
+
+    def work():
+        try:
+            box["r"] = _get_inner(url, params, headers, total, read)
+        except BaseException as e:       # noqa: BLE001 - re-raised in the caller below
+            box["e"] = e
+
+    t = threading.Thread(target=work, daemon=True, name="http-get")
+    t.start()
+    t.join(total + 1.0)
+    if t.is_alive():
+        raise TimeoutError(f"{url[:60]}... took longer than {total:.0f}s")
+    if "e" in box:
+        raise box["e"]
+    return box["r"]
 
 
 def key(name):
@@ -101,8 +123,8 @@ def _yahoo_chart(sym, interval, rng):
         return None
     for host in ("query1", "query2"):
         try:
-            r = requests.get(f"https://{host}.finance.yahoo.com/v8/finance/chart/{quote(sym)}",
-                             params={"interval": interval, "range": rng}, headers=UA, timeout=6)
+            r = bounded_get(f"https://{host}.finance.yahoo.com/v8/finance/chart/{quote(sym)}",
+                            params={"interval": interval, "range": rng}, total=12)
             if r.status_code in (429, 403):
                 _YB["until"] = time.time() + 90
                 _err("yahoo", f"{sym}: HTTP {r.status_code} (blocked, backup sources in use)")
@@ -118,7 +140,7 @@ def _yahoo_chart(sym, interval, rng):
                           dtype="float64").dropna()
             if len(s) >= 3:
                 return s
-        except (requests.Timeout, requests.ConnectionError) as e:
+        except (requests.Timeout, requests.ConnectionError, TimeoutError) as e:
             _YB["until"] = time.time() + 30
             _err("yahoo", f"{sym}: {e!r}")
             return None
@@ -136,8 +158,8 @@ def _yahoo_series(sym, plans):
 
 
 def _kraken_gold():
-    r = requests.get("https://api.kraken.com/0/public/OHLC",
-                     params={"pair": "PAXGUSD", "interval": 1}, headers=UA, timeout=10).json()
+    r = bounded_get("https://api.kraken.com/0/public/OHLC",
+                    params={"pair": "PAXGUSD", "interval": 1}, total=12).json()
     res = r["result"]
     rows = res[next(k for k in res if k != "last")]
     return pd.Series([float(x[4]) for x in rows],
@@ -145,7 +167,7 @@ def _kraken_gold():
 
 
 def _fred_series(sid):
-    r = bounded_get(f"https://fred.stlouisfed.org/graph/fredgraph.csv?id={sid}", total=20)
+    r = bounded_get(f"https://fred.stlouisfed.org/graph/fredgraph.csv?id={sid}", total=30, read=20)
     r.raise_for_status()
     rows = [(d, float(v)) for d, v in list(csv.reader(io.StringIO(r.text)))[1:] if v not in (".", "")][-80:]
     return pd.Series([v for _, v in rows], index=pd.to_datetime([d for d, _ in rows], utc=True), dtype="float64")
@@ -179,16 +201,26 @@ def _stats(s, src):
 
 
 def fetch_gold():
-    """Fast gold feed (1-minute bars). Returns stats dict or None."""
+    """Fast gold feed (1-minute bars). Returns stats dict or None.
+    Order: Twelve Data XAU/USD (real spot, same level as the verified price) -> Yahoo (spot, else GC=F futures) -> Kraken PAXG."""
     st = None
-    for sym in SYMBOLS["gold"]:
-        s = _yahoo_series(sym, PLANS_FAST)
-        if s is not None:
-            st = _stats(s, "Yahoo")
-            st["sym"] = sym
-            break
+    td = _TD["s"]
+    if td is not None:
+        td_age = time.time() - td.index[-1].timestamp()
+        # market open: the series must be recent (it is refreshed every 2 min); market closed: Friday's last bar is the truth
+        if td_age < 420 or (not gold_market_open() and time.time() - _TD["t"] < 6 * 3600):
+            st = _stats(td, "TwelveData")
+            st["sym"] = "XAU/USD"
+    if st is None:
+        for sym in SYMBOLS["gold"]:
+            s = _yahoo_series(sym, PLANS_FAST)
+            if s is not None:
+                st = _stats(s, "Yahoo")
+                st["sym"] = sym
+                break
     if st is None and _TD["s"] is not None and time.time() - _TD["t"] < 900:
         st = _stats(_TD["s"], "TwelveData")
+        st["sym"] = "XAU/USD"
     if st is None:
         try:
             st = _stats(_kraken_gold(), "Kraken PAXG")
@@ -227,18 +259,29 @@ def fetch_others():
 
 # ------------------------------------------------- gold quotes + verification
 _TD = {"s": None, "t": 0.0}
+_TDQ = {"day": "", "n": 0}   # credits used today (UTC day)
 
 
 def fetch_twelvedata():
-    """Twelve Data XAU/USD 1-minute series (1 credit per call; called every 3 min = 480/day of 800 free)."""
+    """Twelve Data XAU/USD 1-minute series (1 credit per call; every 2 min while the market is open = 720/day of 800 free)."""
     k = key("TWELVEDATA_API_KEY")
     if not k:
         _health("td", None, "no key")
         return None
+    day = time.strftime("%Y-%m-%d", time.gmtime())
+    if _TDQ["day"] != day:
+        _TDQ["day"], _TDQ["n"] = day, 0
+    have = _TD["s"] is not None
+    if have and not gold_market_open() and time.time() - _TD["t"] < 1800:
+        return {"p": float(_TD["s"].iloc[-1]), "ts": _TD["s"].index[-1].timestamp()}   # weekend: no need to spend credits
+    if have and _TDQ["n"] >= 760:                                                         # free plan = 800 credits/day
+        _health("td", False, f"daily credit cap reached ({_TDQ['n']}), resumes after 00:00 UTC")
+        return None
     try:
-        r = requests.get("https://api.twelvedata.com/time_series",
-                         params={"symbol": "XAU/USD", "interval": "1min", "outputsize": 300,
-                                 "timezone": "UTC", "apikey": k}, timeout=12).json()
+        _TDQ["n"] += 1
+        r = bounded_get("https://api.twelvedata.com/time_series",
+                        params={"symbol": "XAU/USD", "interval": "1min", "outputsize": 300,
+                                "timezone": "UTC", "apikey": k}, total=15, read=10).json()
         vals = r.get("values")
         if not vals:
             raise RuntimeError(str(r.get("message") or r)[:140])
@@ -257,34 +300,20 @@ def fetch_twelvedata():
 quote_twelvedata = fetch_twelvedata
 
 
-def quote_finnhub():
-    k = key("FINNHUB_API_KEY")
-    if not k:
-        _health("fh", None, "no key")
-        return None
-    try:
-        r = requests.get("https://finnhub.io/api/v1/quote",
-                         params={"symbol": "OANDA:XAU_USD", "token": k}, timeout=8).json()
-        if not r.get("c"):
-            raise RuntimeError(str(r)[:140])
-        _health("fh", True, f"XAU_USD {float(r['c']):,.2f}")
-        return {"p": float(r["c"]), "ts": float(r.get("t") or time.time())}
-    except Exception as e:
-        _err("finnhub", e)
-        _health("fh", False, "error (/status dekhein)")
-        return None
-
-
-def verify_gold(quotes):
+def verify_gold(quotes, closed=False):
     """Cross-check gold SPOT from independent sources. status: verified / single / conflict / none.
     Futures (GC=F) are NEVER used here: futures trade ~$10-25 above spot and would always look like a 'conflict'.
-    Majority rule: 2+ sources agreeing within tolerance = verified (a single outlier source is flagged, not fatal)."""
+    Majority rule: 2+ sources agreeing within tolerance = verified (a single outlier source is flagged, not fatal).
+    closed=True (weekend): every quote is old by definition, so ages are ignored and all sources are compared."""
     now = time.time()
     items = [(n, q) for n, q in quotes.items() if q and n in SPOT_SOURCES]
     if not items:
         return {"status": "none", "price": None, "sources": [], "spread": 0.0, "tol": 0.0}
-    fresh = [(n, q) for n, q in items if now - q["ts"] <= 1200]
-    use = fresh or items  # all stale = market closed, compare anyway
+    if closed:
+        use = items
+    else:
+        fresh = [(n, q) for n, q in items if now - q["ts"] <= 1200]
+        use = fresh or items  # all stale = compare anyway
     prices = sorted(q["p"] for _, q in use)
     mid = len(prices) // 2
     med = prices[mid] if len(prices) % 2 else (prices[mid - 1] + prices[mid]) / 2
@@ -324,7 +353,25 @@ def gold_market_open(now=None):
 # ------------------------------------------------------------ economic calendar
 CAL_HOSTS = ["https://nfs.faireconomy.media", "https://cdn-nfs.faireconomy.media"]
 CAL_FILES = ["ff_calendar_thisweek.json", "ff_calendar_nextweek.json"]
-FOMC_STATEMENT_DAYS = ["2026-12-09", "2027-01-27", "2027-03-17"]   # 2:00 pm ET decision day (Fed published schedule)
+# Official schedules (checked 29 Nov 2026): BLS release calendar (bls.gov/schedule) and Fed FOMC calendar (federalreserve.gov).
+# (date, time in New York, title, impact). Used when the free live feed is blocked. Extend this list every few months.
+SCHEDULE = [
+    ("2026-12-01", 10.0, "JOLTS Job Openings (BLS)", "Medium"),
+    ("2026-12-04", 8.5, "Non-Farm Payrolls / Employment Situation (BLS)", "High"),
+    ("2026-12-09", 14.0, "FOMC Rate Decision (Fed)", "High"),
+    ("2026-12-10", 8.5, "CPI Inflation (BLS)", "High"),
+    ("2026-12-15", 8.5, "PPI (BLS)", "High"),
+    ("2027-01-05", 10.0, "JOLTS Job Openings (BLS)", "Medium"),
+    ("2027-01-08", 8.5, "Non-Farm Payrolls / Employment Situation (BLS)", "High"),
+    ("2027-01-13", 8.5, "CPI Inflation (BLS)", "High"),
+    ("2027-01-14", 8.5, "PPI (BLS)", "High"),
+    ("2027-01-27", 14.0, "FOMC Rate Decision (Fed)", "High"),
+    ("2027-02-02", 10.0, "JOLTS Job Openings (BLS)", "Medium"),
+    ("2027-02-05", 8.5, "Non-Farm Payrolls / Employment Situation (BLS)", "High"),
+    ("2027-02-11", 8.5, "CPI Inflation (BLS)", "High"),
+    ("2027-02-12", 8.5, "PPI (BLS)", "High"),
+    ("2027-03-17", 14.0, "FOMC Rate Decision (Fed)", "High"),
+]
 CAL_KEY_RE = re.compile(r"cpi|ppi|fomc|fed|powell|payroll|nonfarm|employment|unemployment|jobless|claims|gdp|pce|"
                         r"retail sales|ism|interest rate|inflation|jolts|adp", re.I)
 _CAL = {"events": [], "t": 0.0}
@@ -341,21 +388,13 @@ def _et_to_utc(date_str, hour_et):
 
 
 def static_events(now=None):
-    """Fallback when the free calendar feed is blocked: FOMC decision days and the first-Friday jobs report
-    (approximate: BLS sometimes shifts the date by a week - the live feed always overrides this)."""
+    """Fallback when the free calendar feed is blocked: the official BLS/Fed dates in SCHEDULE (exact days and times)."""
     now = now or time.time()
     out = []
-    for ds in FOMC_STATEMENT_DAYS:
-        ts = _et_to_utc(ds, 14)
-        out.append({"title": "FOMC Rate Decision (static)", "impact": "High", "ts": ts, "key": f"fomc|{int(ts)}",
+    for ds, hr, title, impact in SCHEDULE:
+        ts = _et_to_utc(ds, hr)
+        out.append({"title": title, "impact": impact, "ts": ts, "key": f"{title}|{int(ts)}",
                     "forecast": "", "previous": ""})
-    d0 = pd.Timestamp(now, unit="s", tz="UTC").tz_localize(None).normalize()
-    for m in range(0, 3):
-        first = (d0.replace(day=1) + pd.DateOffset(months=m))
-        fri = first + pd.Timedelta(days=(4 - first.weekday()) % 7)
-        ts = _et_to_utc(fri.strftime("%Y-%m-%d"), 8.5)
-        out.append({"title": "Non-Farm Payrolls (static, approx)", "impact": "High", "ts": ts,
-                    "key": f"nfp|{int(ts)}", "forecast": "", "previous": ""})
     return [e for e in out if e["ts"] > now - 3600]
 
 
@@ -397,7 +436,7 @@ def fetch_calendar():
     if fb:
         fb.sort(key=lambda e: e["ts"])
         _CAL["events"], _CAL["t"] = fb, time.time()
-        _health("cal", False, f"feed blocked, {len(fb)} static FOMC/NFP dates in use")
+        _health("cal", True, f"live feed blocked - {len(fb)} official BLS/Fed dates in use")
         return fb
     _health("cal", False, "calendar unreachable (news-based triggers still work)")
     return None
@@ -443,34 +482,12 @@ def quote_swissquote():
         return None
 
 
-def quote_goldapi():
-    """gold-api.com free spot price (no key)."""
-    try:
-        r = bounded_get("https://api.gold-api.com/price/XAU", total=10)
-        r.raise_for_status()
-        j = r.json()
-        p = float(j["price"])
-        if not 500 < p < 20000:
-            raise ValueError("price out of range")
-        ts = time.time()
-        try:
-            ts = pd.Timestamp(j["updatedAt"]).timestamp()
-        except Exception:
-            pass
-        _health("ga", True, f"XAU {p:,.2f}")
-        return {"p": p, "ts": ts}
-    except Exception as e:
-        _err("goldapi", e)
-        _health("ga", False, "error (/status dekhein)")
-        return None
-
-
-SPOT_SOURCES = ("TwelveData", "Finnhub", "Swissquote", "GoldAPI", "Yahoo")   # Yahoo only when it is real spot (XAUUSD=X)
+SPOT_SOURCES = ("TwelveData", "Swissquote", "Yahoo")   # Yahoo only when it is real spot (XAUUSD=X)
 
 
 # ------------------------------------------------------------------- FRED
 def _fred(series_id):
-    r = bounded_get(f"https://fred.stlouisfed.org/graph/fredgraph.csv?id={series_id}", total=20)
+    r = bounded_get(f"https://fred.stlouisfed.org/graph/fredgraph.csv?id={series_id}", total=30, read=20)
     r.raise_for_status()
     rows = list(csv.reader(io.StringIO(r.text)))[1:]
     return [float(v) for _, v in rows if v not in (".", "")]
@@ -535,7 +552,7 @@ def _news_finnhub():
     rows = []
     for cat in ("general", "forex"):
         try:
-            r = requests.get("https://finnhub.io/api/v1/news", params={"category": cat, "token": k}, timeout=10).json()
+            r = bounded_get("https://finnhub.io/api/v1/news", params={"category": cat, "token": k}, total=12).json()
             for x in r[:60]:
                 c = classify(x.get("headline", ""))
                 if c:
@@ -573,8 +590,8 @@ def fetch_news():
 
 # --------------------------------------------------------------- order flow
 def _flow_kraken():
-    r = requests.get("https://api.kraken.com/0/public/Trades",
-                     params={"pair": "PAXGUSD", "count": 1000}, headers=UA, timeout=10).json()
+    r = bounded_get("https://api.kraken.com/0/public/Trades",
+                    params={"pair": "PAXGUSD", "count": 1000}, total=12).json()
     res = r["result"]
     tr = res[next(k for k in res if k != "last")]
     buy = sum(float(x[1]) for x in tr if x[3] == "b")
@@ -583,8 +600,8 @@ def _flow_kraken():
         raise ValueError("no trades")
     imb = None
     try:
-        d = requests.get("https://api.kraken.com/0/public/Depth",
-                         params={"pair": "PAXGUSD", "count": 50}, headers=UA, timeout=10).json()["result"]
+        d = bounded_get("https://api.kraken.com/0/public/Depth",
+                        params={"pair": "PAXGUSD", "count": 50}, total=12).json()["result"]
         book = d[next(iter(d))]
         bids = sum(float(x[0]) * float(x[1]) for x in book["bids"])
         asks = sum(float(x[0]) * float(x[1]) for x in book["asks"])
@@ -595,8 +612,8 @@ def _flow_kraken():
 
 
 def _flow_binance():
-    t = requests.get("https://api.binance.com/api/v3/aggTrades",
-                     params={"symbol": "PAXGUSDT", "limit": 1000}, headers=UA, timeout=10).json()
+    t = bounded_get("https://api.binance.com/api/v3/aggTrades",
+                    params={"symbol": "PAXGUSDT", "limit": 1000}, total=12).json()
     buy = sum(float(x["q"]) for x in t if not x["m"])
     sell = sum(float(x["q"]) for x in t if x["m"])
     if buy + sell <= 0:
@@ -605,8 +622,8 @@ def _flow_binance():
 
 
 def _flow_okx():
-    t = requests.get("https://www.okx.com/api/v5/market/trades",
-                     params={"instId": "XAUT-USDT", "limit": 500}, headers=UA, timeout=10).json()["data"]
+    t = bounded_get("https://www.okx.com/api/v5/market/trades",
+                    params={"instId": "XAUT-USDT", "limit": 500}, total=12).json()["data"]
     buy = sum(float(x["sz"]) for x in t if x["side"] == "buy")
     sell = sum(float(x["sz"]) for x in t if x["side"] == "sell")
     if buy + sell <= 0:
