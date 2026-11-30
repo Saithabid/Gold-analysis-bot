@@ -19,6 +19,8 @@ STATIC_MODELS = ["gemini-2.5-flash-lite", "gemini-2.5-flash", "gemini-2.0-flash"
 _BAD = re.compile(r"preview|exp|tts|image|live|audio|thinking|8b|robotics|computer|embed|vision", re.I)
 _CALLS = deque()       # timestamps of calls in the last 24h
 _COOL = {}             # model -> cooldown until
+_WHY = {}              # model -> short reason of its last failure (shown on the status chip)
+_BACKOFF = {"until": 0.0, "why": ""}   # every model rate-limited -> stop calling for a few minutes
 _MODELS = {"list": None, "t": 0.0}
 
 SYSTEM = ("You simulate a panel of three INDEPENDENT gold (XAUUSD) analysts who each read the same data.\n"
@@ -126,7 +128,17 @@ def build_prompt(market, fred, news, flow, event=None, verif=None, cal=None, rea
 def _panel_call(prompt, apikey):
     """One request -> list of analyst votes. Raises RuntimeError if every model failed."""
     last = "no model available"
-    for model in model_chain(apikey):
+    chain = model_chain(apikey)
+    if not chain:
+        now = time.time()
+        cooling = [f"{m.replace('gemini-', '')}: {_WHY.get(m, 'cooldown')}" for m, t in _COOL.items() if t > now]
+        last = "all models cooling down - " + ("; ".join(cooling[:3]) or "retrying soon")
+    deadline = time.time() + 50          # one analyst run never blocks longer than ~50s, however many models time out
+    n429 = 0
+    for model in chain:
+        if time.time() > deadline:
+            last = f"{model}: skipped, 50s limit reached; " + last
+            break
         try:
             r = requests.post(
                 f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
@@ -134,14 +146,22 @@ def _panel_call(prompt, apikey):
                 json={"systemInstruction": {"parts": [{"text": SYSTEM}]},
                       "contents": [{"parts": [{"text": prompt}]}],
                       "generationConfig": {"temperature": 0.2, "responseMimeType": "application/json"}},
-                timeout=30)
+                timeout=20)
             if r.status_code == 429:
-                _COOL[model] = time.time() + 120
+                _COOL[model] = time.time() + 180
+                _WHY[model] = "429 limit"
+                n429 += 1
                 last = f"{model}: 429 rate/quota limit"
                 continue
             if r.status_code in (400, 403, 404):
                 _COOL[model] = time.time() + 6 * 3600 if r.status_code == 404 else time.time() + 900
+                _WHY[model] = f"HTTP {r.status_code}"
                 last = f"{model}: HTTP {r.status_code} {r.text[:100]}"
+                continue
+            if r.status_code >= 500:
+                _COOL[model] = time.time() + 120
+                _WHY[model] = f"HTTP {r.status_code}"
+                last = f"{model}: HTTP {r.status_code}"
                 continue
             r.raise_for_status()
             _CALLS.append(time.time())
@@ -163,6 +183,11 @@ def _panel_call(prompt, apikey):
         except Exception as e:
             last = f"{model}: {e!r}"[:160]
             data._err("ai", last)
+            if isinstance(e, requests.RequestException):      # timeout / connection problem: skip this model for a while
+                _COOL[model] = time.time() + 300
+                _WHY[model] = "timeout" if isinstance(e, requests.Timeout) else "network error"
+    if chain and n429 == len(chain):
+        _BACKOFF["until"], _BACKOFF["why"] = time.time() + 300, last
     raise RuntimeError(last)
 
 
@@ -173,13 +198,16 @@ def ask(market, fred, news, flow, event=None, verif=None, cal=None, reaction=Non
         data._health("ai", None, "not connected (GEMINI_API_KEY nahi hai)")
         return None
     data._health("ai", None, "analysts soch rahe hain...")
+    if time.time() < _BACKOFF["until"]:
+        data._health("ai", False, f"rate limit: {int(_BACKOFF['until'] - time.time())}s wait ({_BACKOFF['why'][:60]})")
+        return None
     if calls_24h() >= DAILY_CAP:
         data._health("ai", False, f"daily budget {DAILY_CAP} reached (GEMINI_DAILY_CAP)")
         return None
     try:
         ok = _panel_call(build_prompt(market, fred, news, flow, event, verif, cal, reaction), apikey)
     except Exception as e:
-        data._health("ai", False, f"{str(e)[:70]}")
+        data._health("ai", False, f"{str(e)[:150]}")
         return None
     need = 2 if len(ok) >= 3 else len(ok)
     buy = [r for r in ok if r["decision"] == "BUY"]
