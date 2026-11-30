@@ -18,7 +18,7 @@ import signal_engine
 import signal_state
 import tracker
 
-VERSION = "v7.2"
+VERSION = "v7.3"
 PKT = timezone(timedelta(hours=5))
 STATE = {"market": {}, "fred": {}, "news": [], "flow": None, "ai": None, "quotes": {}, "verif": None,
          "event": None, "result": None, "updated": None, "seen": set(), "cal": [], "calstate": None}
@@ -64,7 +64,7 @@ def _publish():
             elif res["decision"] != "NO DATA":
                 ev = STATE["event"]
                 cs0 = STATE["calstate"]
-                fresh = bool(ev and now - ev["ts"] < 180) or bool(cs0 and cs0["mode"] == "LIVE")
+                fresh = bool(ev and ev.get("big") and now - ev["ts"] < 180) or bool(cs0 and cs0["mode"] == "LIVE")
                 raw, raw_conf = res["decision"], res["confidence"]
                 final = SIG.step(res["eff_score"], fresh, res["price"], now, FAST["on"])
                 conf, pup = signal_state.confidence_for(final, res["eff_score"], raw, raw_conf)
@@ -280,6 +280,8 @@ def _latch(evs, now):
     Now each kind fires once, then is silent for 5 minutes. Headlines (Breaking / Data-Fed) are already de-duplicated."""
     out = []
     for e in evs:
+        if e.startswith("Nifty"):      # Indian index: not a gold driver, and its feed glitches (Yahoo 429) -> false "halchal"
+            continue
         if e.startswith(("Breaking:", "Data/Fed news:")):
             out.append(e)
             continue
@@ -325,7 +327,7 @@ def job_engine():
 
 
 WORKERS = (("gold", iv(15, 5), job_gold), ("others", iv(60, 15), job_others),
-           ("twelve", iv(120, 60), job_twelve), ("swiss", iv(20, 8), job_swiss),
+           ("twelve", 120, job_twelve), ("swiss", iv(20, 8), job_swiss),
            ("flow", iv(60, 20), job_flow), ("news", iv(15, 10), job_news), ("fred", 60, job_fred),
            ("calendar", 60, job_calendar), ("engine", iv(5, 2), job_engine))
 BOOT = {"pid": None, "wd": None, "lock": threading.Lock()}
