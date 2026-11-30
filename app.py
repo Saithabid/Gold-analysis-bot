@@ -3,6 +3,7 @@ Run:    python app.py
 Deploy: gunicorn app:server --workers 1 --threads 4 --timeout 120
 Keys (Render > Environment): GEMINI_API_KEY, TWELVEDATA_API_KEY, FINNHUB_API_KEY"""
 import os
+import re
 import threading
 import time
 from datetime import datetime, timedelta, timezone
@@ -17,7 +18,7 @@ import signal_engine
 import signal_state
 import tracker
 
-VERSION = "v7.1"
+VERSION = "v7.2"
 PKT = timezone(timedelta(hours=5))
 STATE = {"market": {}, "fred": {}, "news": [], "flow": None, "ai": None, "quotes": {}, "verif": None,
          "event": None, "result": None, "updated": None, "seen": set(), "cal": [], "calstate": None}
@@ -270,6 +271,33 @@ def job_calendar():
         NXT["cal"] = time.time() + 600
 
 
+LATCH = {}   # market-move kind -> last time it fired
+
+
+def _latch(evs, now):
+    """A market-move trigger ("Gold +0.08% in 5 min") stays true for the whole 5-minute window, so without this it fired on
+    every 5-second tick: Gemini was called every 20s (426 calls in 14h, quota gone) and fast mode never switched off.
+    Now each kind fires once, then is silent for 5 minutes. Headlines (Breaking / Data-Fed) are already de-duplicated."""
+    out = []
+    for e in evs:
+        if e.startswith(("Breaking:", "Data/Fed news:")):
+            out.append(e)
+            continue
+        m = re.match(r"[A-Za-z0-9 ]+?(?= [+-]\d)", e)
+        kind = m.group(0) if m else e[:12]
+        if now - LATCH.get(kind, 0.0) >= 300:
+            LATCH[kind] = now
+            out.append(e)
+    return out
+
+
+def _is_big(evs, g):
+    """Only real shocks (breaking/data headline, or gold >= 0.25% in 5 min) switch on FAST mode (4x quicker signal changes)."""
+    if any(e.startswith(("Breaking:", "Data/Fed news:")) for e in evs):
+        return True
+    return bool(g) and abs(g.get("pct_5m", 0) or 0) >= 0.25
+
+
 def job_engine():
     now = time.time()
     with LOCK:
@@ -277,17 +305,18 @@ def job_engine():
     cs = events.calendar_state(cal, now)
     with LOCK:
         STATE["calstate"] = cs
-        evs = events.detect(STATE["market"], STATE["news"], STATE["seen"], now, FAST["on"])
+        evs = events.detect(STATE["market"], STATE["news"], STATE["seen"], now, cs["mode"] != "NORMAL")
+        evs = _latch(evs, now)
         if evs:
-            STATE["event"] = {"ts": now, "reasons": evs[:3]}
+            STATE["event"] = {"ts": now, "reasons": evs[:3], "big": _is_big(evs, STATE["market"].get("gold"))}
         ev, ai_view, g = STATE["event"], STATE["ai"], STATE["market"].get("gold")
-    FAST["on"] = cs["mode"] != "NORMAL" or bool(ev and now - ev["ts"] < 300)
+    FAST["on"] = cs["mode"] != "NORMAL" or bool(ev and ev.get("big") and now - ev["ts"] < 300)
     REPORTS.update(cal, g, now, ai_view["reason"] if ai_view and now - ai_view["ts"] < 900 else "")
     _publish()
     if ai.enabled() and STATE["news"]:
         gap = now - AI_BUSY["last"]
         run = now >= NXT["ai"]                                              # normal 5-minute cycle
-        run = run or (bool(evs) and gap >= (20 if FAST["on"] else 45))      # shock / breaking headline
+        run = run or (bool(evs) and gap >= (30 if FAST["on"] else 60))      # shock / breaking headline
         run = run or (cs["mode"] == "LIVE" and gap >= 25)                   # every 25s while a release is live
         run = run or (cs["mode"] == "PRE" and cs["current"]["ts"] - now <= 90 and gap >= 60)  # baseline before it
         if run:
