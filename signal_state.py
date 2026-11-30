@@ -40,9 +40,10 @@ class SignalState:
             if event or self._persist(tgt, 90 * k, now):
                 self._set(tgt, price, now)
         elif tgt == "NEUTRAL":
-            if abs(eff) < FADE and self._persist("NEUTRAL", 180 * k, now):
-                self._set("NEUTRAL", price, now)
-            elif abs(eff) >= FADE:
+            lean = eff if self.cur == "BUY" else -eff     # > 0 = score still points the SAME way as our signal
+            if lean < FADE and self._persist("NEUTRAL", 180 * k, now):
+                self._set("NEUTRAL", price, now)          # flat OR pointing the other way: let the signal go
+            elif lean >= FADE:
                 self.pend = None  # still leaning our way: keep holding
         else:  # opposite direction
             if abs(eff) >= FLIP and (event or self._persist(tgt, 180 * k, now)):
