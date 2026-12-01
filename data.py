@@ -59,7 +59,7 @@ CATS = [  # used to sort Finnhub headlines into our categories (and drop irrelev
 NEWS_MAX_AGE = 48 * 3600
 
 HEALTH = {k: {"ok": None, "detail": "waiting"} for k in
-          ("gold", "market", "td", "sq", "fred", "news", "flow", "ai", "cal")}
+          ("gold", "market", "td", "sq", "fred", "news", "flow", "ai", "cal", "planet")}
 HEALTH["ai"] = {"ok": None, "detail": "key mil gayi, pehle jawab ka intezar" if os.environ.get("GEMINI_API_KEY", "").strip()
                 else "not connected (GEMINI_API_KEY nahi hai)"}
 LAST_ERR = {}
@@ -259,35 +259,72 @@ def fetch_others():
 
 # ------------------------------------------------- gold quotes + verification
 _TD = {"s": None, "t": 0.0}
-_TDQ = {"day": "", "n": 0}   # credits used today (UTC day)
+_TDH = {"df": None}          # 1-minute OHLC history (UTC index; columns open/high/low/close) for the planet indicator
+_TDQ = {"day": "", "n": 0, "block": 0.0}   # credits used today (UTC day) + "do not call before" time
+_TD_KEEP = 6000
+
+
+def td_history():
+    """Copy of the 1-minute OHLC history (or None)."""
+    d = _TDH["df"]
+    return d.copy() if d is not None else None
+
+
+def _td_block_until_midnight():
+    t = time.time()
+    return (t // 86400 + 1) * 86400 + 30
 
 
 def fetch_twelvedata():
-    """Twelve Data XAU/USD 1-minute series (1 credit per call; every 2 min while the market is open = 720/day of 800 free)."""
+    """Twelve Data XAU/USD 1-minute candles (1 credit per call whatever the size; every 2 min while the market is open = 720/day of 800 free).
+    First call loads up to 5000 candles, later calls only fetch the gap and merge it into the history."""
     k = key("TWELVEDATA_API_KEY")
     if not k:
         _health("td", None, "no key")
         return None
+    now = time.time()
     day = time.strftime("%Y-%m-%d", time.gmtime())
     if _TDQ["day"] != day:
         _TDQ["day"], _TDQ["n"] = day, 0
     have = _TD["s"] is not None
-    if have and not gold_market_open() and time.time() - _TD["t"] < 1800:
+    if have and not gold_market_open() and now - _TD["t"] < 1800:
         return {"p": float(_TD["s"].iloc[-1]), "ts": _TD["s"].index[-1].timestamp()}   # weekend: no need to spend credits
+    if now < _TDQ["block"]:
+        _health("td", False, "credits finished / waiting, resumes automatically")
+        return None
     if have and _TDQ["n"] >= 760:                                                         # free plan = 800 credits/day
         _health("td", False, f"daily credit cap reached ({_TDQ['n']}), resumes after 00:00 UTC")
         return None
+    hist = _TDH["df"]
+    if hist is None or len(hist) == 0:
+        size = 5000
+    else:
+        gap = (now - hist.index[-1].timestamp()) / 60.0
+        size = int(max(30, min(5000, gap + 6)))
     try:
         _TDQ["n"] += 1
         r = bounded_get("https://api.twelvedata.com/time_series",
-                        params={"symbol": "XAU/USD", "interval": "1min", "outputsize": 300,
-                                "timezone": "UTC", "apikey": k}, total=15, read=10).json()
+                        params={"symbol": "XAU/USD", "interval": "1min", "outputsize": size,
+                                "timezone": "UTC", "apikey": k}, total=20, read=15).json()
         vals = r.get("values")
         if not vals:
-            raise RuntimeError(str(r.get("message") or r)[:140])
+            msg = str(r.get("message") or r)[:200]
+            low = msg.lower()
+            if "run out of api credits" in low or "daily" in low and "credit" in low:
+                _TDQ["block"] = _td_block_until_midnight()
+            elif "current minute" in low or "per minute" in low:
+                _TDQ["block"] = now + 65
+            raise RuntimeError(msg[:140])
         vals = list(reversed(vals))  # API gives newest first
-        s = pd.Series([float(v["close"]) for v in vals],
-                      index=pd.to_datetime([v["datetime"] for v in vals], utc=True), dtype="float64")
+        idx = pd.to_datetime([v["datetime"] for v in vals], utc=True)
+        df = pd.DataFrame({c: [float(v[c]) for v in vals] for c in ("open", "high", "low", "close")},
+                          index=idx, dtype="float64")
+        if hist is not None and len(hist):
+            df = pd.concat([hist, df])
+            df = df[~df.index.duplicated(keep="last")].sort_index()
+        df = df.iloc[-_TD_KEEP:]
+        _TDH["df"] = df
+        s = df["close"].iloc[-300:]
         _TD["s"], _TD["t"] = s, time.time()
         _health("td", True, f"XAU/USD {s.iloc[-1]:,.2f}")
         return {"p": float(s.iloc[-1]), "ts": s.index[-1].timestamp()}
