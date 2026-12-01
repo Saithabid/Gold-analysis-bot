@@ -14,11 +14,12 @@ from dash import Dash, Input, Output, dcc, html
 import ai
 import data
 import events
+import planet
 import signal_engine
 import signal_state
 import tracker
 
-VERSION = "v7.3"
+VERSION = "v8.0"
 PKT = timezone(timedelta(hours=5))
 STATE = {"market": {}, "fred": {}, "news": [], "flow": None, "ai": None, "quotes": {}, "verif": None,
          "event": None, "result": None, "updated": None, "seen": set(), "cal": [], "calstate": None}
@@ -133,7 +134,7 @@ def iv(normal, fast):
 
 WSTAT = {}
 WLIMIT = {"engine": 45, "gold": 60, "others": 120, "twelve": 60, "swiss": 45,
-          "flow": 60, "news": 120, "fred": 90, "calendar": 90}
+          "flow": 60, "news": 120, "fred": 90, "calendar": 90, "planet": 60}
 
 
 def _spawn(name):
@@ -224,6 +225,17 @@ def job_swiss():
 
 def job_twelve():
     _store_quote("TwelveData", data.fetch_twelvedata())
+
+
+def job_planet():
+    """Feeds the newest closed 1-minute-based candles to the planetary indicator (no network, uses the TwelveData history)."""
+    df = data.td_history()
+    if df is not None:
+        planet.MGR.update(df)
+        data._health("planet", planet.MGR.err == "", ("error: " + planet.MGR.err) if planet.MGR.err else
+                     f"M5 {planet.MGR.engines[5].n} / M15 {planet.MGR.engines[15].n} candles")
+    else:
+        data._health("planet", None, "TwelveData candles ka intezar")
 
 
 def job_flow():
@@ -329,7 +341,8 @@ def job_engine():
 WORKERS = (("gold", iv(15, 5), job_gold), ("others", iv(60, 15), job_others),
            ("twelve", 120, job_twelve), ("swiss", iv(20, 8), job_swiss),
            ("flow", iv(60, 20), job_flow), ("news", iv(15, 10), job_news), ("fred", 60, job_fred),
-           ("calendar", 60, job_calendar), ("engine", iv(5, 2), job_engine))
+           ("calendar", 60, job_calendar), ("engine", iv(5, 2), job_engine),
+           ("planet", 20, job_planet))
 BOOT = {"pid": None, "wd": None, "lock": threading.Lock()}
 
 
@@ -492,7 +505,8 @@ app.layout = html.Div([
 CAT_COLORS = {"India/Nifty": "#f472b6", "Gold": "#f5b301", "Fed/Macro": "#38bdf8", "Iran/Gulf": "#fb923c",
               "Russia/Ukraine": "#a78bfa", "USA Politics": "#2dd4bf"}
 HEALTH_LABELS = [("gold", "Gold feed"), ("td", "TwelveData"), ("sq", "Swissquote"), ("market", "Market data"),
-                 ("news", "News"), ("fred", "Fed"), ("cal", "Calendar"), ("flow", "Order flow"), ("ai", "AI analysts")]
+                 ("news", "News"), ("fred", "Fed"), ("cal", "Calendar"), ("flow", "Order flow"), ("ai", "AI analysts"),
+                 ("planet", "Planet indicator")]
 
 
 def _cls(v, eps=0.005):
@@ -735,6 +749,56 @@ def record_card():
                     className="card")
 
 
+def _fp(x):
+    return "-" if x is None else f"{x:,.2f}"
+
+
+def planet_card(price=None):
+    """Sun + All Planets Reversal indicator: entry / SL / TP1 / TP2 for M5 and M15 plus its own track record."""
+    try:
+        v = planet.MGR.view(price)
+    except Exception as e:
+        return html.Div([html.H3("Planet indicator"), html.Div(f"Display error: {e}", className="small")], className="card")
+    blocks = []
+    for t in v["tfs"]:
+        head = [html.B(f"M{t['tf']}  ")]
+        if not t["ready"]:
+            blocks.append(html.Div([*head, html.Span(f"candles jama ho rahe hain ({t['bars']}/{planet.PINE['lookback'] + 1}), indicator tayyar nahi",
+                                                     className="small")], className="nitem"))
+            continue
+        L = t["last"]
+        if L is None:
+            body = html.Div("Abhi koi signal nahi (indicator khamosh).", className="small")
+        else:
+            buy = L["side"] == "BUY"
+            cls = "up" if buy else "down"
+            tm = datetime.fromtimestamp(L["t_sig"], PKT).strftime("%d %b %H:%M")
+            stt = {"OPEN": "Open (chal raha)", "TP1": "TP1 hit", "TP2": "TP2 hit", "SL": "SL hit", "EXP": "Expire (24h)"}[L["status"]]
+            way = " · ⚠ TP1 se pehle planet line aati hai" if L.get("way") else ""
+            body = html.Div([
+                html.Div([html.Span(f"{'▲ BUY' if buy else '▼ SELL'}", className=f"pill {cls}"),
+                          html.Span(f" {L['planet']} @ {_fp(L['level'])} · {tm} PKT · {stt}")], className="nmeta"),
+                html.Div([html.Span(f"Entry {_fp(L['entry'])}", className="hchip"), html.Span(f"SL {_fp(L['sl'])}", className="hchip"),
+                          html.Span(f"TP1 {_fp(L['tp1'])}", className="hchip"), html.Span(f"TP2 {_fp(L['tp2'])}", className="hchip")],
+                         className="health", style={"marginTop": "4px"}),
+                html.Div(f"Risk {L['risk']:.2f} · ATR {L['atr']:.2f}{way}", className="small")])
+        near = f"Nazdeek lines: upar {_fp(t['near_up'][0]) if t['near_up'] else '-'} {t['near_up'][1] if t['near_up'] else ''} · " \
+               f"neeche {_fp(t['near_dn'][0]) if t['near_dn'] else '-'} {t['near_dn'][1] if t['near_dn'] else ''}"
+        s_ = t["stats"]
+        rec = (f"Record: {s_['wins']} jeet / {s_['sl']} SL" + (f" ({s_['win_pct']:.0f}%)" if s_["win_pct"] is not None else "") +
+               f" · net {s_['net_r']:+.1f}R (TP1 par) · open {s_['open']}")
+        recent = [html.Span(f"{'▲' if r['side'] == 'BUY' else '▼'} {datetime.fromtimestamp(r['t_sig'], PKT).strftime('%d %b %H:%M')} {r['status']}",
+                            className="hchip") for r in t["recent"]]
+        blocks.append(html.Div([html.Div(head), body, html.Div(near, className="small"), html.Div(rec, className="small"),
+                                html.Div(recent, className="health", style={"marginTop": "0"})], className="nitem"))
+    note = ("TradingView wale indicator ka hu-ba-hu port (entry us ki shart par candle close hone ke baad). TP/SL hamara izafa hai: "
+            f"SL planet line/candle ke {planet.SL_BUF_ATR} ATR bahar, TP1 {planet.TP1_R}R, TP2 {planet.TP2_R}R. Accuracy abhi sabit nahi, "
+            "pehle track record dekhein. Financial advice nahi.")
+    if v["err"]:
+        note += f" Error: {v['err']}"
+    return html.Div([html.H3("Sun + Planets Reversal (Entry / TP / SL)"), *blocks, html.Div(note, className="small")], className="card")
+
+
 # --------------------------------------------------------------------- build
 def news_items(res, expanded, raw=None):
     now = time.time()
@@ -836,7 +900,7 @@ def build(expanded=False):
     factors = html.Div([html.H3("Why this signal"), *rows], className="card")
 
     left = [hero(res, g, verif, ev, cs), meter, flow]
-    right = [c for c in (chart, cal_card(cs), report_card(), factors, record_card()) if c is not None]
+    right = [c for c in (chart, planet_card(g["last"] if g else None), cal_card(cs), report_card(), factors, record_card()) if c is not None]
     root = [top, html.Div([html.Div(left, className="col"), html.Div(right, className="col")], className="cols"),
             html.H3("Market data (original sources)", style={"margin": "18px 4px 10px", "fontSize": "12px", "letterSpacing": "1.4px",
                                                            "color": "#94a3b8", "textTransform": "uppercase"}),
@@ -844,6 +908,15 @@ def build(expanded=False):
     news, extra = news_items(res, expanded, st["news"])
     label = "See less" if expanded else f"See more ({extra})"
     return root, news or html.Div("Abhi koi news nahi (48h).", className="small"), label, "btn" if extra else "btn hide", [health_strip(), foot]
+
+
+def _planet_status():
+    try:
+        v = planet.MGR.view()
+        return {"err": v["err"], "tfs": [{"tf": t["tf"], "bars": t["bars"], "ready": t["ready"], "stats": t["stats"],
+                                          "last": t["last"]} for t in v["tfs"]]}
+    except Exception as e:
+        return {"err": repr(e)}
 
 
 @server.route("/status")
@@ -862,7 +935,7 @@ def status():
                    decision=res["decision"] if res else None, confidence=round(res["confidence"], 1) if res else None,
                    raw_decision=res.get("raw_decision") if res else None, closed=res.get("closed") if res else None,
                    agreement=res.get("agreement") if res else None, price_check=verif, last_event=ev,
-                   fast_mode=FAST["on"], ai_calls_24h=ai.calls_24h(), news_count=len(st["news"]),
+                   fast_mode=FAST["on"], planet=_planet_status(), ai_calls_24h=ai.calls_24h(), news_count=len(st["news"]),
                    calendar={"mode": cs["mode"], "next": [{"title": e["title"], "in_min": round((e["ts"] - now) / 60)}
                                                          for e in cs["next"][:4]]} if cs else None,
                    keys_set={"gemini": ai.enabled(), "twelvedata": bool(data.key("TWELVEDATA_API_KEY")),
