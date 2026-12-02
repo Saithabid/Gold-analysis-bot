@@ -19,7 +19,7 @@ import signal_engine
 import signal_state
 import tracker
 
-VERSION = "v8.1"
+VERSION = "v8.1.1"
 PKT = timezone(timedelta(hours=5))
 STATE = {"market": {}, "fred": {}, "news": [], "flow": None, "ai": None, "quotes": {}, "verif": None,
          "event": None, "result": None, "updated": None, "seen": set(), "cal": [], "calstate": None}
@@ -233,7 +233,7 @@ def job_planet():
     if df is not None:
         planet.MGR.update(df)
         data._health("planet", planet.MGR.err == "", ("error: " + planet.MGR.err) if planet.MGR.err else
-                     f"M5 {planet.MGR.engines[5].n} / M15 {planet.MGR.engines[15].n} candles")
+                     " / ".join(f"M{k} {e.n} candles" for k, e in planet.MGR.engines.items()))
     else:
         data._health("planet", None, "TwelveData candles ka intezar")
 
