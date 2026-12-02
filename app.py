@@ -19,7 +19,7 @@ import signal_engine
 import signal_state
 import tracker
 
-VERSION = "v8.0.1"
+VERSION = "v8.1"
 PKT = timezone(timedelta(hours=5))
 STATE = {"market": {}, "fred": {}, "news": [], "flow": None, "ai": None, "quotes": {}, "verif": None,
          "event": None, "result": None, "updated": None, "seen": set(), "cal": [], "calstate": None}
@@ -465,32 +465,26 @@ color:#e8ecf8;font-family:Inter,system-ui,-apple-system,"Segoe UI",Roboto,sans-s
 .rec{display:flex;flex-wrap:wrap;gap:8px;margin-bottom:10px}
 .rbox{flex:1;min-width:84px;background:rgba(255,255,255,.06);border-radius:12px;padding:8px;text-align:center}
 .rbox b{display:block;font-size:20px}.rbox span{font-size:10px;color:var(--mut);font-weight:700;letter-spacing:1px}
-.pgrid{display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:12px}
-.ptile{background:var(--card);border:1px solid var(--bd);border-radius:16px;padding:12px;min-width:0}
-.phead{display:flex;align-items:center;gap:10px;flex-wrap:wrap;border-radius:12px;padding:10px 12px;margin-bottom:10px;color:#fff}
-.phead.buy{background:linear-gradient(90deg,#15803d,#22c55e)}.phead.sell{background:linear-gradient(90deg,#b91c1c,#ef4444)}.phead.off{background:rgba(255,255,255,.08)}
-.ptf{font-size:22px;font-weight:800}.pside{font-size:18px;font-weight:800;flex:1}
-.pst{font-size:12px;font-weight:800;padding:4px 10px;border-radius:99px;background:rgba(0,0,0,.3)}
-.pst.go{background:#fff;color:#15803d;animation:blink 1.4s infinite}.pst.win{background:#fff;color:#15803d}.pst.loss{background:#fff;color:#b91c1c}.pst.late,.pst.wait{background:rgba(0,0,0,.3)}
-.pwhen{font-size:14px;margin-bottom:10px}
-.prows{display:grid;gap:6px}
-.prow{display:flex;align-items:center;gap:8px;border-radius:10px;padding:8px 10px;background:rgba(255,255,255,.05);border-left:4px solid #94a3b8}
-.prow.dn{border-left-color:#ef4444}.prow.up{border-left-color:#22c55e}.prow.fl{border-left-color:#f59e0b}
-.pk{font-size:11px;font-weight:800;letter-spacing:1px;color:var(--mut);width:84px}
-.prow b{font-size:18px;flex:1}.prow.dn b{color:#f87171}.prow.up b{color:#4ade80}.pn{font-size:11px;color:var(--mut)}
-.pbar{position:relative;height:10px;border-radius:99px;margin:14px 4px 4px}
-.pbar .mk{position:absolute;top:-4px;width:4px;height:18px;border-radius:3px;background:#fff;opacity:.55;transform:translateX(-50%)}
-.pbar .mk.now{top:-6px;width:8px;height:22px;opacity:1;background:#fff;box-shadow:0 0 0 3px rgba(0,0,0,.45)}
-.plab{display:flex;justify-content:space-between;font-size:10px;font-weight:700;margin:0 2px}
-.plab .up{color:#4ade80}.plab .dn{color:#f87171}.plab .fl{color:#fbbf24}
-.pwarn{margin-top:8px;font-size:12px;font-weight:600;color:#fbbf24}
-.prec{display:flex;gap:8px;margin-top:12px}
-.pbox{flex:1;background:rgba(255,255,255,.06);border-radius:12px;padding:8px 4px;text-align:center}
-.pbox b{display:block;font-size:16px}.pbox span{font-size:10px;color:var(--mut);font-weight:700}
-.pbox b.up{color:#4ade80}.pbox b.dn{color:#f87171}
-.pchs{display:flex;flex-wrap:wrap;gap:6px;margin-top:10px}
-.pch{font-size:11px;font-weight:700;padding:4px 9px;border-radius:99px;border:1px solid}
-.pch.up{color:#4ade80;border-color:#22c55e66;background:#22c55e1a}.pch.dn{color:#f87171;border-color:#ef444466;background:#ef44441a}.pch.fl{color:#94a3b8;border-color:#94a3b866}
+.pblock{display:grid;grid-template-columns:minmax(0,1.5fr) minmax(0,1fr);gap:12px;margin-bottom:12px}
+@media(max-width:520px){.pblock{grid-template-columns:minmax(0,1fr)}}
+.pbox2{border-radius:22px;padding:18px;color:#fff;background:linear-gradient(135deg,#312e81,#6d28d9);box-shadow:0 8px 24px rgba(79,70,229,.25)}
+.pbtop{display:flex;justify-content:space-between;align-items:center}
+.pbt{font-size:13px;font-weight:800;letter-spacing:1.5px;background:rgba(255,255,255,.2);border-radius:99px;padding:4px 12px;display:inline-block}
+.pbadge{font-size:12px;font-weight:800;padding:4px 12px;border-radius:99px;background:rgba(0,0,0,.28)}
+.pbadge.go{background:#fff;color:#4c1d95}.pbadge.win{background:#bbf7d0;color:#14532d}.pbadge.loss{background:#fecaca;color:#7f1d1d}
+.pbig{font-size:38px;font-weight:800;margin:8px 0 2px;line-height:1.1}
+.pbwhen{font-size:14px}.pbs{font-size:12px;opacity:.8;margin-top:6px;line-height:1.4}
+.prows2{display:grid;gap:6px;margin-top:12px}
+.prow2{display:flex;align-items:center;gap:8px;background:rgba(0,0,0,.22);border-radius:12px;padding:9px 12px}
+.prow2 .pk{font-size:12px;font-weight:700;width:80px;opacity:.85}.prow2 b{font-size:19px;flex:1}.prow2 .pn{font-size:11px;opacity:.75}
+.prow2.s b{color:#fecaca}.prow2.t b{color:#bbf7d0}
+.pside2{background:var(--card);border:1px solid var(--bd);border-radius:22px;padding:14px;min-width:0}
+.plh{font-size:12px;font-weight:700;letter-spacing:1px;color:var(--mut);text-transform:uppercase}
+.plsums{display:flex;gap:12px;align-items:baseline;margin:8px 0;font-size:13px;color:var(--mut)}
+.plsum b{font-size:22px;color:#e8ecf8}.plsum.w b{color:#86efac}.plsum.l b{color:#fca5a5}
+.pllist{display:grid;gap:4px;max-height:260px;overflow:auto}
+.plrow{display:flex;justify-content:space-between;font-size:13px;padding:6px 8px;border-radius:8px;background:rgba(255,255,255,.05)}
+.pr.w{color:#86efac}.pr.l{color:#fca5a5}.pr.o{color:#94a3b8}
 .health{display:flex;flex-wrap:wrap;gap:8px;margin-top:14px}
 .hchip{font-size:11px;font-weight:600;padding:5px 10px;border-radius:99px;background:var(--card);border:1px solid var(--bd);color:var(--mut)}
 .hchip b{display:inline-block;width:8px;height:8px;border-radius:50%;margin-right:6px;background:var(--am)}
@@ -786,88 +780,65 @@ def _ago_txt(sec):
     return f"{dur(sec)} pehle"
 
 
-def _bar(L, price):
-    """SL ---- entry ---- TP1 ---- TP2 strip with a white marker for the current price."""
-    lo, hi = sorted((L["sl"], L["tp2"]))
-    span = (hi - lo) or 1.0
-    pos = lambda p: max(0.0, min(100.0, (p - lo) / span * 100))
-    buy = L["side"] == "BUY"
-    grad = "linear-gradient(90deg,#ef4444,#f59e0b 35%,#22c55e)" if buy else "linear-gradient(270deg,#ef4444,#f59e0b 35%,#22c55e)"
-    kids = [html.I(className="mk e", style={"left": f"{pos(L['entry'])}%"}), html.I(className="mk t", style={"left": f"{pos(L['tp1'])}%"})]
-    if price:
-        kids.append(html.I(className="mk now", style={"left": f"{pos(price)}%"}))
-    labs = ([("SL", "dn"), ("Entry", "fl"), ("TP1", "up"), ("TP2", "up")] if buy else [("TP2", "up"), ("TP1", "up"), ("Entry", "fl"), ("SL", "dn")])
-    return html.Div([html.Div(kids, className="pbar", style={"background": grad}),
-                     html.Div([html.Span(n, className=c) for n, c in labs], className="plab")])
-
-
 def planet_card(price=None):
-    """Sun + All Planets Reversal indicator: one simple tile per timeframe (M5 / M15) with entry, SL, TP1, TP2, time and track record."""
+    """Sun + All Planets Reversal indicator. Per timeframe: one calm indigo signal box (entry / SL / TP1 / TP2, time) and a side list
+    of the last 24 hours' results. Older results drop out by themselves."""
     try:
         v = planet.MGR.view(price)
     except Exception as e:
         return html.Div([html.H3("Planet indicator"), html.Div(f"Display error: {e}", className="small")], className="card")
     now = time.time()
-    tiles = []
+    blocks = []
     for t in v["tfs"]:
-        tf = t["tf"]
+        tf, L, s_ = t["tf"], t["last"], t["stats"]
         if not t["ready"]:
-            tiles.append(html.Div([html.Div([html.Span(f"M{tf}", className="ptf"), html.Span("Tayyar ho raha hai", className="pst wait")], className="phead off"),
-                                   html.Div(f"Candles jama ho rahi hain ({t['bars']}/{planet.PINE['lookback'] + 1})", className="small")], className="ptile"))
-            continue
-        L, s_ = t["last"], t["stats"]
-        win = f"{s_['win_pct']:.0f}%" if s_["win_pct"] is not None else "-"
-        wcls = "up" if (s_["win_pct"] or 0) >= 50 else "dn" if s_["win_pct"] is not None else "fl"
-        rec = html.Div([html.Div([html.B(win, className=wcls), html.Span("pichla record")], className="pbox"),
-                        html.Div([html.B(f"{s_['wins']}✔ {s_['sl']}✖"), html.Span("TP / SL")], className="pbox"),
-                        html.Div([html.B(f"{s_['net_r']:+.1f}R"), html.Span("net (TP1 par)")], className="pbox")], className="prec")
-        recent = [html.Span(f"{'▲' if r['side'] == 'BUY' else '▼'} {datetime.fromtimestamp(r['t_sig'], PKT).strftime('%H:%M')} "
-                            f"{'✔' if r['status'] in ('TP1', 'TP2') else '✖' if r['status'] == 'SL' else '…'}",
-                            className="pch " + ("up" if r["status"] in ("TP1", "TP2") else "dn" if r["status"] == "SL" else "fl"))
-                  for r in t["recent"]]
-        if L is None:
-            tiles.append(html.Div([html.Div([html.Span(f"M{tf}", className="ptf"), html.Span("Koi signal nahi", className="pst wait")], className="phead off"),
-                                   html.Div("Indicator khamosh hai. Naya signal candle band hone par yahin aayega.", className="small"),
-                                   rec], className="ptile"))
-            continue
-        buy = L["side"] == "BUY"
-        age = now - L["t_sig"]
-        far = price is not None and abs(price - L["entry"]) > 0.35 * L["risk"]
-        if L["status"] == "OPEN":
-            if age <= tf * 60 * 1.5 and not far:
-                st_txt, st_cls = "ABHI LEIN", "go"
-            else:
-                st_txt, st_cls = "LATE: chal raha hai", "late"
+            box = html.Div([html.Div(f"M{tf}", className="pbt"), html.Div("Tayyar ho raha hai", className="pbig"),
+                            html.Div(f"Candles jama ho rahi hain ({t['bars']}/{planet.PINE['lookback'] + 1})", className="pbs")], className="pbox2")
+        elif L is None:
+            box = html.Div([html.Div(f"M{tf}", className="pbt"), html.Div("Koi signal nahi", className="pbig"),
+                            html.Div("Naya signal candle band hone par yahin aayega.", className="pbs")], className="pbox2")
         else:
-            st_txt, st_cls = {"TP1": ("TP1 HIT ✔", "win"), "TP2": ("TP2 HIT ✔✔", "win"), "SL": ("SL HIT ✖", "loss"),
-                              "EXP": ("Khatam (24h)", "late")}[L["status"]], None
-            st_txt, st_cls = st_txt
-        head = html.Div([html.Span(f"M{tf}", className="ptf"), html.Span(f"{'▲ BUY' if buy else '▼ SELL'}", className="pside"),
-                         html.Span(st_txt, className=f"pst {st_cls}")], className="phead " + ("buy" if buy else "sell"))
-        when = html.Div([html.B(datetime.fromtimestamp(L["t_sig"], PKT).strftime("%d %b, %H:%M PKT")),
-                         html.Span(f" · {_ago_txt(age)}"),
-                         html.Div(f"M{tf} candle band hone par signal bana", className="small", style={"marginTop": "2px"})], className="pwhen")
-        rows = html.Div([
-            html.Div([html.Span("ENTRY", className="pk"), html.B(_fp(L["entry"])),
-                      html.Span(f"{'BUY' if buy else 'SELL'} yahan se", className="pn")], className="prow fl"),
-            html.Div([html.Span("STOP LOSS", className="pk"), html.B(_fp(L["sl"])), html.Span(f"{abs(L['entry'] - L['sl']):.1f} door", className="pn")], className="prow dn"),
-            html.Div([html.Span("TP1", className="pk"), html.B(_fp(L["tp1"])), html.Span(f"{abs(L['tp1'] - L['entry']):.1f} door", className="pn")], className="prow up"),
-            html.Div([html.Span("TP2", className="pk"), html.B(_fp(L["tp2"])), html.Span(f"{abs(L['tp2'] - L['entry']):.1f} door", className="pn")], className="prow up")],
-            className="prows")
-        kids = [head, when, rows]
-        if L["status"] == "OPEN" and price:
-            kids.append(html.Div(f"Abhi price {_fp(price)} · entry se {price - L['entry']:+.1f}", className="small"))
-        kids.append(_bar(L, price if L["status"] == "OPEN" else None))
-        if L.get("way") and L["status"] == "OPEN":
-            kids.append(html.Div("⚠ TP1 se pehle planet line aati hai, wahan price ruk sakta hai.", className="pwarn"))
-        kids += [rec, html.Div(recent, className="pchs")]
-        tiles.append(html.Div(kids, className="ptile"))
-    note = (f"TradingView indicator ka hu-ba-hu port. Signal tabhi aata hai jab M5/M15 candle band ho jaye (3 min tak der ho sakti hai). "
-            f"SL planet line se {planet.SL_BUF_ATR} ATR bahar, TP1 {planet.TP1_R}R, TP2 {planet.TP2_R}R. 'Pichla record' wahi hai jo is indicator ne "
-            "yahan asal mein kiya (TP1 tak pohanchna = jeet), aage ki guarantee nahi. Financial advice nahi.")
+            buy = L["side"] == "BUY"
+            age = now - L["t_sig"]
+            far = price is not None and abs(price - L["entry"]) > 0.35 * L["risk"]
+            if L["status"] == "OPEN":
+                badge, bcls = (("ABHI LEIN", "go") if age <= tf * 60 * 1.5 and not far else ("Late: entry na lein", "late"))
+            else:
+                badge, bcls = {"TP1": ("TP1 HIT ✔", "win"), "TP2": ("TP2 HIT ✔✔", "win"), "SL": ("SL HIT ✖", "loss"),
+                               "EXP": ("Khatam (24h)", "late")}[L["status"]]
+            sl_note = "Entry par (breakeven)" if L["status"] in ("TP1", "TP2") else f"{abs(L['entry'] - L['sl']):.1f} door"
+            rows = [("Entry", _fp(L["entry"]), "yahan se", "e"), ("Stop loss", _fp(L["sl"]), sl_note, "s"),
+                    ("TP 1", _fp(L["tp1"]), f"{abs(L['tp1'] - L['entry']):.1f} door", "t"),
+                    ("TP 2", _fp(L["tp2"]), f"{abs(L['tp2'] - L['entry']):.1f} door", "t")]
+            kids = [html.Div([html.Span(f"M{tf}", className="pbt"), html.Span(badge, className=f"pbadge {bcls}")], className="pbtop"),
+                    html.Div(f"{'▲ BUY' if buy else '▼ SELL'}", className="pbig"),
+                    html.Div([html.B(datetime.fromtimestamp(L["t_sig"], PKT).strftime("%d %b, %H:%M PKT")), f" · {_ago_txt(age)}"], className="pbwhen"),
+                    html.Div(f"M{tf} candle band hone par signal bana", className="pbs"),
+                    html.Div([html.Div([html.Span(n, className="pk"), html.B(val), html.Span(nt, className="pn")], className=f"prow2 {c}")
+                              for n, val, nt, c in rows], className="prows2")]
+            if L["status"] == "OPEN" and price:
+                kids.append(html.Div(f"Abhi price {_fp(price)} · entry se {price - L['entry']:+.1f}", className="pbs"))
+            if L.get("way"):
+                kids.append(html.Div("TP planet line se pehle rakha hai (wahan price ruk sakta hai).", className="pbs"))
+            box = html.Div(kids, className="pbox2")
+        hist = [html.Div([html.Span(f"{'▲' if r['side'] == 'BUY' else '▼'} {datetime.fromtimestamp(r['t_sig'], PKT).strftime('%H:%M')}"),
+                          html.B({"TP1": "TP1 ✔", "TP2": "TP2 ✔✔", "SL": "SL ✖", "EXP": "khatam", "OPEN": "chal raha"}[r["status"]],
+                                 className="pr " + ("w" if r["status"] in ("TP1", "TP2") else "l" if r["status"] == "SL" else "o"))],
+                         className="plrow") for r in t["recent"]]
+        side = html.Div([html.Div(f"M{tf} · pichle 24 ghante", className="plh"),
+                         html.Div([html.Span([html.B(str(s_["wins"])), " TP"], className="plsum w"),
+                                   html.Span([html.B(str(s_["sl"])), " SL"], className="plsum l"),
+                                   html.Span(f"{s_['win_pct']:.0f}% jeet" if s_["win_pct"] is not None else "-", className="plsum")],
+                                  className="plsums"),
+                         html.Div(hist if hist else html.Div("Abhi koi nahi", className="pbs"), className="pllist"),
+                         html.Div(f"Net {s_['net_r']:+.1f}R", className="pbs") if s_["resolved"] else None], className="pside2")
+        blocks.append(html.Div([box, side], className="pblock"))
+    note = ("TradingView indicator ka hu-ba-hu port. Signal candle band hone ke baad aata hai (3 min tak der ho sakti hai). "
+            f"SL planet line se {planet.SL_BUF_ATR} ATR bahar, TP1 {planet.TP1_R}R, TP2 {planet.TP2_R}R, aur agar rastay mein planet line ho to TP uss se pehle. "
+            "TP1 hit ke baad SL entry par aa jata hai. Fehrist 24 ghante baad khud hat jati hai. Guarantee nahi, financial advice nahi.")
     if v["err"]:
         note += f" Error: {v['err']}"
-    return html.Div([html.H3("Sun + Planets: Entry / TP / SL"), html.Div(tiles, className="pgrid"), html.Div(note, className="small")], className="card")
+    return html.Div([html.H3("Sun + Planets: Entry / TP / SL"), *blocks, html.Div(note, className="small")], className="card")
 
 
 # --------------------------------------------------------------------- build
