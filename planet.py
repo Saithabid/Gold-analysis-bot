@@ -43,8 +43,12 @@ DEGREES = (0, 90, 180, 270)
 TFS = (5, 15)             # candle sizes (minutes) shown on the dashboard; the indicator itself works on any timeframe
 SL_BUF_ATR = 0.5          # SL is placed this many ATR BEYOND the planetary line / signal-candle extreme ("had se door")
 MIN_RISK_ATR = 0.8        # SL is never closer to entry than this many ATR (keeps SL out of the normal noise)
-TP1_R = 1.5               # TP1 = entry + 1.5 x risk
-TP2_R = 3.0               # TP2 = entry + 3.0 x risk
+TP1_R = 1.0               # TP1 = entry + 1.0 x risk  (near target: hit more often)
+TP2_R = 2.0               # TP2 = entry + 2.0 x risk
+LINE_GAP_ATR = 0.1        # "flexible" targets: if a planetary line sits before a target, the target moves to just before the line
+MIN_TP1_R = 0.6           # ...but TP1 is never pulled closer than 0.6 x risk
+HOLD_S = 24 * 3600        # the side list and statistics only show the last 24 hours
+CFG_VER = "v8.1"          # rows saved with other settings are dropped on load
 EXPIRE_S = 24 * 3600      # a signal that touched neither TP1 nor SL within 24h is marked expired
 KEEP_ROWS = 800
 LOG_PATH = os.environ.get("PLANET_LOG_PATH", "planet_log.json")
@@ -187,10 +191,22 @@ def make_trade(sig):
     below = [x for x in levels if x < c]
     line_up = min(above) if above else None
     line_dn = max(below) if below else None
-    if sig["side"] == 1:
-        way = line_up is not None and line_up < tp1       # a planetary line sits between entry and TP1
-    else:
-        way = line_dn is not None and line_dn > tp1
+    way = False
+    gap = LINE_GAP_ATR * atr
+    sgn = 1 if sig["side"] == 1 else -1
+    ahead = sorted((x for x in levels if (x - c) * sgn > 0), key=lambda x: abs(x - c))      # lines in the trade direction, nearest first
+    for x in ahead:                                           # TP1: stop just before the first line if it is not too close
+        if abs(x - c) < abs(tp1 - c):
+            cand = x - sgn * gap
+            if (cand - c) * sgn >= MIN_TP1_R * risk:
+                tp1, way = cand, True
+            break
+    for x in ahead:                                           # TP2: first line between TP1 and TP2
+        if abs(tp1 - c) + 0.3 * risk <= abs(x - c) < abs(tp2 - c):
+            tp2, way = x - sgn * gap, True
+            break
+    if abs(tp2 - c) < abs(tp1 - c) + 0.3 * risk:
+        tp2 = c + sgn * (abs(tp1 - c) + 0.3 * risk)
     return {"entry": c, "sl": sl, "tp1": tp1, "tp2": tp2, "risk": risk, "line_up": line_up, "line_dn": line_dn, "way": way}
 
 
@@ -220,8 +236,9 @@ def resolve(row, df1, now):
             if t1_hit:
                 status = "TP1"
         else:                                         # TP1 already reached
-            if sl_hit:
-                done = True                           # fell back to SL afterwards: the signal still counts as TP1
+            be_hit = lo <= row["entry"] if buy else hi >= row["entry"]
+            if be_hit:
+                done = True                           # after TP1 the stop moves to entry: it came back, trade closed, TP1 stays a win
                 break
             if t2_hit:
                 status, done = "TP2", True
@@ -240,9 +257,10 @@ def stats_of(rows):
     c = Counter(r["status"] for r in rs)
     wins, loss = c["TP1"] + c["TP2"], c["SL"]
     resolved = wins + loss
+    net = sum(abs(r["tp1"] - r["entry"]) / r["risk"] for r in rs if r["status"] in ("TP1", "TP2")) - loss
     return {"n": len(rs), "wins": wins, "tp2": c["TP2"], "sl": loss, "open": c["OPEN"], "exp": c["EXP"],
             "resolved": resolved, "win_pct": wins / resolved * 100 if resolved else None,
-            "net_r": TP1_R * wins - loss, "live": sum(1 for r in rs if r.get("live"))}
+            "net_r": net, "live": sum(1 for r in rs if r.get("live"))}
 
 
 def closed_bars(df1, tf_min):
@@ -272,7 +290,7 @@ class Manager:
     def _load(self):
         try:
             with open(LOG_PATH, "r", encoding="utf-8") as f:
-                self.rows = json.load(f)
+                self.rows = [r for r in json.load(f) if r.get("cfg") == CFG_VER]
             self.ids = {r["id"] for r in self.rows}
         except Exception:
             self.rows, self.ids = [], set()
@@ -312,7 +330,7 @@ class Manager:
                             "level": sig["level"], "ts": sig["ts"], "t_sig": t_sig, "atr": sig["atr"],
                             "entry": tr["entry"], "sl": tr["sl"], "tp1": tr["tp1"], "tp2": tr["tp2"], "risk": tr["risk"],
                             "line_up": tr["line_up"], "line_dn": tr["line_dn"], "way": tr["way"],
-                            "status": "OPEN", "final": False, "warm": sig["warm"],
+                            "status": "OPEN", "final": False, "warm": sig["warm"], "cfg": CFG_VER,
                             "live": (now - t_sig) <= 2 * tf * 60 + 180})
                         self.ids.add(rid)
                         changed = True
@@ -324,6 +342,7 @@ class Manager:
                 self.err = repr(e)[:160]
                 print("planet update error:", repr(e))
             self.updated = now
+            self.rows = [r for r in self.rows if now - r["t_sig"] <= 2 * HOLD_S]
             if len(self.rows) > KEEP_ROWS:
                 self.rows = self.rows[-KEEP_ROWS:]
             if changed:
@@ -334,7 +353,9 @@ class Manager:
         with self.lock:
             out = []
             for tf, eng in self.engines.items():
-                rows = [r for r in self.rows if r["tf"] == tf and not r.get("warm")]
+                nw = time.time()
+                allr = [r for r in self.rows if r["tf"] == tf and not r.get("warm")]
+                rows = [r for r in allr if nw - r["t_sig"] <= HOLD_S]
                 ref = price if price else eng.last_close
                 up = dn = None
                 if ref is not None and eng.levels:
@@ -343,8 +364,8 @@ class Manager:
                     up = min(above) if above else None
                     dn = max(below) if below else None
                 out.append({"tf": tf, "bars": eng.n, "ready": eng.n >= PINE["lookback"] + 1,
-                            "last": dict(rows[-1]) if rows else None,
-                            "recent": [dict(r) for r in rows[-6:][::-1]],
+                            "last": dict(allr[-1]) if allr else None,
+                            "recent": [dict(r) for r in rows[-14:][::-1]],
                             "stats": stats_of(rows), "near_up": up, "near_dn": dn,
                             "last_bar": eng.last_ts.timestamp() if eng.last_ts is not None else None})
             return {"tfs": out, "err": self.err, "updated": self.updated}
