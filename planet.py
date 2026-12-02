@@ -40,7 +40,7 @@ PLANETS = (("☉", "Sun", 1.00), ("☽", "Moon", 1.03), ("☿", "Mercury", 1.06)
 DEGREES = (0, 90, 180, 270)
 
 # ====================================================================== PART 2: TP/SL SETTINGS (our addition)
-TFS = (5, 15)             # candle sizes (minutes) shown on the dashboard; the indicator itself works on any timeframe
+TFS = (15,)              # candle sizes (minutes) shown on the dashboard; the indicator itself works on any timeframe
 SL_BUF_ATR = 0.5          # SL is placed this many ATR BEYOND the planetary line / signal-candle extreme ("had se door")
 MIN_RISK_ATR = 0.8        # SL is never closer to entry than this many ATR (keeps SL out of the normal noise)
 TP1_R = 1.0               # TP1 = entry + 1.0 x risk  (near target: hit more often)
