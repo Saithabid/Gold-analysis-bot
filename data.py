@@ -324,7 +324,7 @@ def fetch_twelvedata():
             df = df[~df.index.duplicated(keep="last")].sort_index()
         df = df.iloc[-_TD_KEEP:]
         _TDH["df"] = df
-        s = df["close"].iloc[-300:]
+        s = df["close"].iloc[-1500:]      # ~25h of 1-minute closes: enough for a real 4h and 24h change
         _TD["s"], _TD["t"] = s, time.time()
         _health("td", True, f"XAU/USD {s.iloc[-1]:,.2f}")
         return {"p": float(s.iloc[-1]), "ts": s.index[-1].timestamp()}
