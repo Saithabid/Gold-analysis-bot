@@ -292,6 +292,8 @@ class Manager:
             with open(LOG_PATH, "r", encoding="utf-8") as f:
                 self.rows = [r for r in json.load(f) if r.get("cfg") == CFG_VER]
             self.ids = {r["id"] for r in self.rows}
+            for r in self.rows:
+                r["sent"] = True                    # never re-announce old signals after a restart
         except Exception:
             self.rows, self.ids = [], set()
 
@@ -347,6 +349,14 @@ class Manager:
                 self.rows = self.rows[-KEEP_ROWS:]
             if changed:
                 self._save()
+
+    def new_live(self):
+        """Fresh live signals that were not announced yet (for the phone alert). History rebuilt after a restart is never announced."""
+        with self.lock:
+            out = [r for r in self.rows if r.get("live") and not r.get("warm") and not r.get("sent")]
+            for r in out:
+                r["sent"] = True
+            return [dict(r) for r in out]
 
     # ---- everything the dashboard needs
     def view(self, price=None):
