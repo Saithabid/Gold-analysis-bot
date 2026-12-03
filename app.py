@@ -14,15 +14,16 @@ from dash import Dash, Input, Output, dcc, html
 import ai
 import data
 import events
+import notify
 import planet
 import signal_engine
 import signal_state
 import tracker
 
-VERSION = "v8.1.1"
+VERSION = "v8.2"
 PKT = timezone(timedelta(hours=5))
 STATE = {"market": {}, "fred": {}, "news": [], "flow": None, "ai": None, "quotes": {}, "verif": None,
-         "event": None, "result": None, "updated": None, "seen": set(), "cal": [], "calstate": None}
+         "event": None, "alerts": [], "result": None, "updated": None, "seen": set(), "cal": [], "calstate": None}
 REPORTS = events.ReportBook()
 FAST = {"on": False}   # FAST mode = scheduled release (10 min before .. 20 min after) or a fresh shock
 LOCK = threading.Lock()
@@ -77,9 +78,27 @@ def _publish():
             STATE["updated"] = datetime.now(PKT)
             PUB["ts"], PUB["n"], PUB["err"] = time.time(), PUB["n"] + 1, ""
         tracker.update(None if res.get("closed") else res, g)  # file IO outside the lock
+        _notify_signal(res)
     except Exception as e:
         PUB["err"] = repr(e)[:200]
         print("publish error:", repr(e))
+
+
+NOTE = {"sig": None}
+
+
+def _notify_signal(res):
+    """Phone alert (Telegram, optional) when the dashboard's main signal really changes."""
+    try:
+        d = res.get("decision")
+        if res.get("closed") or d in (None, "NO DATA"):
+            return
+        if NOTE["sig"] is not None and d != NOTE["sig"]:
+            notify.send(f"📊 GOLD SIGNAL: {NOTE['sig']} → {d} | price {res.get('price') or 0:,.2f} | confidence {res.get('confidence', 0):.0f}%"
+                        + (f" | {res['reasons'][0]['text']}" if res.get("reasons") else ""))
+        NOTE["sig"] = d
+    except Exception as e:
+        print("notify signal error:", repr(e))
 
 
 def _safe(fn, *a):
@@ -232,6 +251,8 @@ def job_planet():
     df = data.td_history()
     if df is not None:
         planet.MGR.update(df)
+        for r in planet.MGR.new_live():
+            notify.send(f"🪐 PLANET M{r['tf']} {r['side']} | Entry {r['entry']:,.2f} | SL {r['sl']:,.2f} | TP1 {r['tp1']:,.2f} | TP2 {r['tp2']:,.2f}")
         data._health("planet", planet.MGR.err == "", ("error: " + planet.MGR.err) if planet.MGR.err else
                      " / ".join(f"M{k} {e.n} candles" for k, e in planet.MGR.engines.items()))
     else:
@@ -283,6 +304,7 @@ def job_calendar():
         NXT["cal"] = time.time() + 600
 
 
+ALERT_KEEP_S = 6 * 3600
 LATCH = {}   # market-move kind -> last time it fired
 
 
@@ -323,7 +345,21 @@ def job_engine():
         evs = _latch(evs, now)
         if evs:
             STATE["event"] = {"ts": now, "reasons": evs[:3], "big": _is_big(evs, STATE["market"].get("gold"))}
+            for e in evs:
+                if e.startswith(("Breaking:", "Data/Fed news:")):
+                    STATE["alerts"].append({"ts": now, "text": e})
+        live = cs.get("live") or []
+        for e in live:                                    # a scheduled release (CPI, FOMC, ...) has just come out
+            k = "rel-" + str(e.get("key"))
+            if k not in STATE["seen"]:
+                STATE["seen"].add(k)
+                STATE["alerts"].append({"ts": now, "text": f"RELEASE: {e['title']} abhi aaya (forecast {e.get('forecast') or '-'}, pichla {e.get('previous') or '-'})"})
+                evs = list(evs) + [f"RELEASE: {e['title']}"]
+        STATE["alerts"][:] = [a for a in STATE["alerts"] if now - a["ts"] < ALERT_KEEP_S][-30:]
+        fresh_alerts = [a["text"] for a in STATE["alerts"] if now - a["ts"] < 8]
         ev, ai_view, g = STATE["event"], STATE["ai"], STATE["market"].get("gold")
+    for t in fresh_alerts:
+        notify.send("📰 GOLD ALERT: " + t)
     FAST["on"] = cs["mode"] != "NORMAL" or bool(ev and ev.get("big") and now - ev["ts"] < 300)
     REPORTS.update(cal, g, now, ai_view["reason"] if ai_view and now - ai_view["ts"] < 900 else "")
     _publish()
@@ -841,6 +877,27 @@ def planet_card(price=None):
     return html.Div([html.H3("Sun + Planets: Entry / TP / SL"), *blocks, html.Div(note, className="small")], className="card")
 
 
+def alert_card(alerts):
+    """Breaking headlines / data releases of the last 3 hours (stay visible, unlike the 10-minute banner)."""
+    now = time.time()
+    rows = [a for a in alerts if now - a["ts"] < 3 * 3600][::-1][:4]
+    if not rows:
+        return None
+    items = []
+    for a in rows:
+        t = a["text"]
+        bull = "(bullish for gold)" in t
+        bear = "(bearish for gold)" in t
+        cls = "up" if bull else "down" if bear else "flat"
+        mark = "▲" if bull else "▼" if bear else "●"
+        title = re.sub(r"^(Breaking: |Data/Fed news: )", "", t).replace(" (bullish for gold)", "").replace(" (bearish for gold)", "")
+        items.append(html.Div([html.Div([html.Span(f"{mark} {'Gold ke liye acha' if bull else 'Gold ke liye bura' if bear else 'Zaroori khabar'}",
+                                                   className=f"pill {cls}"),
+                                         html.Span(f"{datetime.fromtimestamp(a['ts'], PKT).strftime('%H:%M')} PKT · {ago(a['ts'])} pehle")], className="nmeta"),
+                               html.Div(title, style={"fontSize": "14px", "fontWeight": "600", "lineHeight": "1.35"})], className="nitem"))
+    return html.Div([html.H3("News alert"), *items], className="card")
+
+
 # --------------------------------------------------------------------- build
 def news_items(res, expanded, raw=None):
     now = time.time()
@@ -941,7 +998,7 @@ def build(expanded=False):
         ], className="frow"))
     factors = html.Div([html.H3("Why this signal"), *rows], className="card")
 
-    left = [hero(res, g, verif, ev, cs), meter, flow]
+    left = [c for c in (hero(res, g, verif, ev, cs), alert_card(st["alerts"]), meter, flow) if c is not None]
     right = [c for c in (chart, planet_card(g["last"] if g else None), cal_card(cs), report_card(), factors, record_card()) if c is not None]
     root = [top, html.Div([html.Div(left, className="col"), html.Div(right, className="col")], className="cols"),
             html.H3("Market data (original sources)", style={"margin": "18px 4px 10px", "fontSize": "12px", "letterSpacing": "1.4px",
@@ -977,7 +1034,8 @@ def status():
                    decision=res["decision"] if res else None, confidence=round(res["confidence"], 1) if res else None,
                    raw_decision=res.get("raw_decision") if res else None, closed=res.get("closed") if res else None,
                    agreement=res.get("agreement") if res else None, price_check=verif, last_event=ev,
-                   fast_mode=FAST["on"], planet=_planet_status(), ai_calls_24h=ai.calls_24h(), news_count=len(st["news"]),
+                   fast_mode=FAST["on"], planet=_planet_status(), telegram={"on": notify.enabled(), **notify.STAT},
+                   alerts=[a["text"][:100] for a in st["alerts"][-5:]], ai_calls_24h=ai.calls_24h(), news_count=len(st["news"]),
                    calendar={"mode": cs["mode"], "next": [{"title": e["title"], "in_min": round((e["ts"] - now) / 60)}
                                                          for e in cs["next"][:4]]} if cs else None,
                    keys_set={"gemini": ai.enabled(), "twelvedata": bool(data.key("TWELVEDATA_API_KEY")),
