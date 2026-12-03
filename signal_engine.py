@@ -61,6 +61,10 @@ def _tanh(x, scale):
     return math.tanh(x / scale)
 
 
+W_MOM, W_TREND = 0.20, 0.15      # price action = 35% of the score (was 15%): the market itself is the best witness
+VETO_START, VETO_SPAN, VETO_MAX = 0.45, 0.35, 0.75   # strong price action against the call shrinks the score by up to 75%
+
+
 def compute(market, fred, news_items, flow):
     factors = []
 
@@ -72,28 +76,33 @@ def compute(market, fred, news_items, flow):
 
     d = m.get("dxy")
     if d:
-        add("US Dollar (DXY)", 0.20, -_tanh(d["pct_1d"], 0.35), f"{d['last']:.2f} ({d['pct_1d']:+.2f}% 24h) - dollar up = gold down")
+        add("US Dollar (DXY)", 0.14, -_tanh(d["pct_1d"], 0.35), f"{d['last']:.2f} ({d['pct_1d']:+.2f}% 24h) - dollar up = gold down")
     y = m.get("us10y")
     if y:
-        add("US 10Y yield", 0.15, -_tanh(y["chg_1d"], 0.06), f"{y['last']:.3f}% ({y['chg_1d']*100:+.1f} bp 24h)")
+        add("US 10Y yield", 0.11, -_tanh(y["chg_1d"], 0.06), f"{y['last']:.3f}% ({y['chg_1d']*100:+.1f} bp 24h)")
     r = f.get("real10")
     if r:
-        add("10Y real yield", 0.10, -_tanh(r["chg5"], 0.10), f"{r['last']:.2f}% ({r['chg5']*100:+.0f} bp 5d)")
+        add("10Y real yield", 0.07, -_tanh(r["chg5"], 0.10), f"{r['last']:.2f}% ({r['chg5']*100:+.0f} bp 5d)")
     avg, scored = score_news(news_items or [])
     if news_items:
-        add("News sentiment", 0.25, _tanh(avg, 0.5), f"{len(news_items)} headlines, avg {avg:+.2f}")
+        add("News sentiment", 0.20, _tanh(avg, 0.5), f"{len(news_items)} headlines, avg {avg:+.2f}")
     if flow:
         v = math.tanh((flow["buy_ratio"] - 0.5) * 5)
         if flow.get("book_imbalance") is not None:
             v = 0.7 * v + 0.3 * math.tanh((flow["book_imbalance"] - 0.5) * 5)
         add("Order flow (proxy)", 0.06, v, f"Buy {flow['buy_ratio']*100:.0f}% / Sell {100-flow['buy_ratio']*100:.0f}% ({flow['source']})")
     g = m.get("gold")
+    pa = 0.0   # price-action score (-1..+1): what gold itself has been doing, from 5 minutes up to 24 hours
     if g:
-        mom = 0.5 * _tanh(g.get("pct_15m", g["pct_1h"]), 0.10) + 0.5 * _tanh(g["pct_1h"], 0.25)
-        add("Gold momentum", 0.15, mom, f"{g['last']:.1f} ({g.get('pct_15m', 0):+.2f}% 15m, {g['pct_1h']:+.2f}% 1h, {g['pct_1d']:+.2f}% 24h)")
+        mom = (0.25 * _tanh(g.get("pct_5m", 0.0), 0.06) + 0.35 * _tanh(g.get("pct_15m", g["pct_1h"]), 0.10)
+               + 0.40 * _tanh(g["pct_1h"], 0.25))
+        add("Gold momentum", W_MOM, mom, f"{g['last']:.1f} ({g.get('pct_5m', 0):+.2f}% 5m, {g.get('pct_15m', 0):+.2f}% 15m, {g['pct_1h']:+.2f}% 1h)")
+        trend = 0.6 * _tanh(g.get("pct_4h", 0.0), 0.5) + 0.4 * _tanh(g.get("pct_1d", 0.0), 0.9)
+        add("Gold trend (4h/24h)", W_TREND, trend, f"{g.get('pct_4h', 0):+.2f}% 4h, {g.get('pct_1d', 0):+.2f}% 24h")
+        pa = (W_MOM * mom + W_TREND * trend) / (W_MOM + W_TREND)
     o = m.get("wti")
     if o:
-        add("Crude oil (WTI)", 0.05, _tanh(o["pct_1d"], 2.0), f"{o['last']:.2f} ({o['pct_1d']:+.2f}% 24h)")
+        add("Crude oil (WTI)", 0.04, _tanh(o["pct_1d"], 2.0), f"{o['last']:.2f} ({o['pct_1d']:+.2f}% 24h)")
 
     if not factors:
         return {"score": 0.0, "decision": "NO DATA", "confidence": 0.0, "prob_up": 50.0,
@@ -101,6 +110,12 @@ def compute(market, fred, news_items, flow):
 
     wsum = sum(x["weight"] for x in factors)
     score = sum(x["weight"] * x["value"] for x in factors) / wsum  # -1..+1 (missing data re-normalized)
+    veto = False
+    if score * pa < 0 and abs(pa) >= VETO_START:
+        # Macro/news say one thing but gold is clearly moving the other way (e.g. SELL while gold rallies for hours):
+        # do not keep shouting the macro view, shrink it smoothly (no hard flip, so no whipsaw).
+        score *= 1 - VETO_MAX * min(1.0, (abs(pa) - VETO_START) / VETO_SPAN)
+        veto = True
 
     if score >= 0.12:
         decision = "BUY"
@@ -118,6 +133,10 @@ def compute(market, fred, news_items, flow):
     # top drivers = factors that moved the score most (shown as chips on the dashboard)
     drivers = sorted(factors, key=lambda x: abs(x["weight"] * x["value"]), reverse=True)[:3]
     reasons = [{"text": x["name"], "bull": x["value"] > 0} for x in drivers if abs(x["value"]) > 0.05]
+    if veto:
+        reasons.insert(0, {"text": "Price macro ke khilaf chal raha hai (signal kamzor)", "bull": pa > 0})
+        reasons = reasons[:3]
 
     return {"score": score, "decision": decision, "confidence": confidence,
-            "prob_up": p_up * 100, "factors": factors, "news": scored, "reasons": reasons}
+            "prob_up": p_up * 100, "factors": factors, "news": scored, "reasons": reasons,
+            "price_action": pa, "veto": veto}
