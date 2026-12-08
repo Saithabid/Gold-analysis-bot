@@ -20,7 +20,7 @@ import signal_engine
 import signal_state
 import tracker
 
-VERSION = "v8.2"
+VERSION = "v8.2.1"
 PKT = timezone(timedelta(hours=5))
 STATE = {"market": {}, "fred": {}, "news": [], "flow": None, "ai": None, "quotes": {}, "verif": None,
          "event": None, "alerts": [], "result": None, "updated": None, "seen": set(), "cal": [], "calstate": None}
