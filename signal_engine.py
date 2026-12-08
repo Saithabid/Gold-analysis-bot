@@ -62,6 +62,7 @@ def _tanh(x, scale):
 
 
 W_MOM, W_TREND = 0.20, 0.15      # price action = 35% of the score (was 15%): the market itself is the best witness
+FLAT_15M, FLAT_1H, FLAT_DAMP = 0.05, 0.15, 0.55      # gold flat (sideways) in the last hour: halve the call, it needs a real move to be sure
 VETO_START, VETO_SPAN, VETO_MAX = 0.45, 0.35, 0.75   # strong price action against the call shrinks the score by up to 75%
 
 
@@ -124,6 +125,11 @@ def compute(market, fred, news_items, flow):
     else:
         decision = "NEUTRAL"
 
+    flat = False
+    if g and not veto and abs(g.get("pct_15m", 0.0)) < FLAT_15M and abs(g["pct_1h"]) < FLAT_1H:
+        # Price is going nowhere: macro/news/old trend alone must not keep shouting BUY or SELL (shown as "SIDEWAYS" on the page)
+        score *= FLAT_DAMP
+        flat = True
     p_up = 1 / (1 + math.exp(-4.5 * score))
     base = max(p_up, 1 - p_up) * 100
     sign = 1 if score >= 0 else -1
@@ -133,10 +139,13 @@ def compute(market, fred, news_items, flow):
     # top drivers = factors that moved the score most (shown as chips on the dashboard)
     drivers = sorted(factors, key=lambda x: abs(x["weight"] * x["value"]), reverse=True)[:3]
     reasons = [{"text": x["name"], "bull": x["value"] > 0} for x in drivers if abs(x["value"]) > 0.05]
+    if flat:
+        reasons.insert(0, {"text": "Market sideways hai (signal halka)", "bull": score > 0})
+        reasons = reasons[:3]
     if veto:
         reasons.insert(0, {"text": "Price macro ke khilaf chal raha hai (signal kamzor)", "bull": pa > 0})
         reasons = reasons[:3]
 
     return {"score": score, "decision": decision, "confidence": confidence,
             "prob_up": p_up * 100, "factors": factors, "news": scored, "reasons": reasons,
-            "price_action": pa, "veto": veto}
+            "price_action": pa, "veto": veto, "flat": flat}
