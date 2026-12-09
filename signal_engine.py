@@ -1,6 +1,7 @@
 """Scoring engine: turns indicators + news + order flow into one BUY / SELL / NEUTRAL signal
 with a confidence %. Pure Python, no paid services."""
 import math
+import re
 import time
 
 try:
@@ -31,9 +32,21 @@ BEAR = {
 }
 
 
+GEO = ("war", "escalat", "invasion", "missile", "attack", "strike", "drone", "explosion", "tension", "conflict", "nuclear",
+       "hormuz", "sanction", "tariff", "ceasefire", "truce", "peace", "de-escalat")      # geopolitics: weak, slow-moving gold driver
+NOISE = re.compile(r"^(i|we|my|how|why|what|when|where|inside|meet|the story of|a look)\b|opinion|podcast|interview|photos?\b|"
+                   r"in pictures|explainer|what to know|newsletter|review:|\bwatch:|\bquiz\b|^analysis\b", re.I)
+
+
 def score_headline(title):
     t = title.lower()
-    kw = sum(w for k, w in BULL.items() if k in t) + sum(w for k, w in BEAR.items() if k in t)
+    kw = 0.0
+    for d in (BULL, BEAR):
+        for k, w in d.items():
+            if k in t:
+                kw += w * (0.5 if k in GEO or any(g in k for g in GEO) else 1.0)   # "war" in every headline must not mean constant BUY
+    if NOISE.search(title.strip()):
+        kw *= 0.25                                                                    # feature / opinion pieces are not market news
     s = math.tanh(kw)
     # VADER only for gold-specific headlines (sentiment of gold news ~ gold direction)
     if _vader and "gold" in t:
@@ -47,7 +60,7 @@ def score_news(items):
     for it in items:
         s = score_headline(it["title"])
         age_h = (now - it["ts"]) / 3600 if it.get("ts") else 12
-        w = math.exp(-max(age_h, 0) / 8.0)  # newer headlines count more
+        w = math.exp(-max(age_h, 0) / 4.0)  # newer headlines count more (half the weight after ~2.8h)
         scored.append({**it, "score": s, "w": w, "impact": round(s * w * 100)})
         if abs(s) > 0.01:  # neutral headlines don't dilute the signal
             num += s * w
@@ -86,7 +99,7 @@ def compute(market, fred, news_items, flow):
         add("10Y real yield", 0.07, -_tanh(r["chg5"], 0.10), f"{r['last']:.2f}% ({r['chg5']*100:+.0f} bp 5d)")
     avg, scored = score_news(news_items or [])
     if news_items:
-        add("News sentiment", 0.20, _tanh(avg, 0.5), f"{len(news_items)} headlines, avg {avg:+.2f}")
+        add("News sentiment", 0.12, _tanh(avg, 0.5), f"{len(news_items)} headlines, avg {avg:+.2f}")
     if flow:
         v = math.tanh((flow["buy_ratio"] - 0.5) * 5)
         if flow.get("book_imbalance") is not None:
