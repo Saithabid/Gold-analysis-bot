@@ -2,14 +2,16 @@
 Run:    python app.py
 Deploy: gunicorn app:server --workers 1 --threads 4 --timeout 120
 Keys (Render > Environment): GEMINI_API_KEY, TWELVEDATA_API_KEY, FINNHUB_API_KEY"""
+import json
 import os
 import re
+import tempfile
 import threading
 import time
 from datetime import datetime, timedelta, timezone
 
 import plotly.graph_objects as go
-from dash import Dash, Input, Output, dcc, html
+from dash import Dash, Input, Output, ctx, dcc, html
 
 import ai
 import data
@@ -21,13 +23,38 @@ import signal_engine
 import signal_state
 import tracker
 
-VERSION = "v8.4"
+VERSION = "v8.5"
 PKT = timezone(timedelta(hours=5))
 STATE = {"market": {}, "fred": {}, "news": [], "flow": None, "ai": None, "quotes": {}, "verif": None,
          "event": None, "alerts": [], "monitor": [], "pos": {"cot": None, "mfx": None}, "result": None, "updated": None, "seen": set(), "cal": [], "calstate": None}
 REPORTS = events.ReportBook()
 FAST = {"on": False}   # FAST mode = scheduled release (10 min before .. 20 min after) or a fresh shock
 LOCK = threading.Lock()
+MASTER_FILE = os.environ.get("MASTER_PATH", os.path.join(tempfile.gettempdir(), "gold_master.json"))
+
+
+def _load_master():
+    try:
+        with open(MASTER_FILE) as f:
+            j = json.load(f)
+        return {"on": bool(j.get("on", True)), "since": float(j.get("since", time.time()))}
+    except Exception:
+        return {"on": True, "since": time.time()}        # no saved choice: run as before
+
+
+MASTER = _load_master()     # the ON/OFF switch. OFF = no worker touches any network / API / AI, page shows the last data dimmed
+
+
+def set_master(on):
+    MASTER["on"], MASTER["since"] = bool(on), time.time()
+    try:
+        with open(MASTER_FILE, "w") as f:
+            json.dump(MASTER, f)
+    except Exception as e:
+        print("master save error:", repr(e))
+    if on:                                               # waking up: do not wait for the old schedules
+        for k in NXT:
+            NXT[k] = 0.0
 SIG = signal_state.SignalState()
 
 
@@ -172,6 +199,10 @@ def _spawn(name):
 
     def run():
         while st["gen"] == gen:            # an older (hung) thread stops itself when it finally returns
+            if not MASTER["on"]:           # switch is OFF: do nothing (no data call, no credit, no AI), just stay alive
+                st["start"] = st["end"] = time.time()
+                time.sleep(1)
+                continue
             t0 = time.time()
             st["start"] = t0
             try:
@@ -500,7 +531,7 @@ WORKERS = (("gold", iv(15, 5), job_gold), ("others", iv(60, 15), job_others),
            ("flow", iv(60, 20), job_flow), ("news", iv(15, 10), job_news), ("fred", 60, job_fred),
            ("calendar", 60, job_calendar), ("engine", iv(5, 2), job_engine),
            ("planet", 20, job_planet), ("monitor", 15, job_monitor),
-           ("cot", 1800, job_cot), ("mfx", 300, job_mfx), ("backtest", 600, job_backtest))
+           ("cot", 1800, job_cot), ("mfx", 1800, job_mfx), ("backtest", 600, job_backtest))
 BOOT = {"pid": None, "wd": None, "lock": threading.Lock()}
 
 
@@ -552,6 +583,12 @@ color:#e8ecf8;font-family:Inter,system-ui,-apple-system,"Segoe UI",Roboto,sans-s
 .dot{width:9px;height:9px;border-radius:50%;background:var(--up);animation:pulse 1.6s infinite}
 .dot.wait{background:var(--am)}
 @keyframes pulse{0%{box-shadow:0 0 0 0 rgba(34,197,94,.7)}70%{box-shadow:0 0 0 10px rgba(34,197,94,0)}100%{box-shadow:0 0 0 0 rgba(34,197,94,0)}}
+.mbar{display:flex;align-items:center;gap:12px;flex-wrap:wrap}
+.msw{border:0;border-radius:999px;padding:11px 20px;font-weight:800;font-size:14px;letter-spacing:.5px;cursor:pointer;color:#fff}
+.msw.on{background:linear-gradient(90deg,#16a34a,#22c55e);box-shadow:0 0 18px rgba(34,197,94,.35)}
+.msw.off{background:linear-gradient(90deg,#b91c1c,#ef4444);box-shadow:0 0 18px rgba(239,68,68,.35)}
+.mnote{font-size:12px;color:var(--mut);flex:1;min-width:200px}
+#shell.dim{opacity:.38;filter:grayscale(.85)}
 .cols{display:grid;grid-template-columns:minmax(0,1fr);gap:14px}
 @media(min-width:960px){.cols{grid-template-columns:minmax(0,1.15fr) minmax(0,1fr)}}
 .col{display:flex;flex-direction:column;gap:14px;min-width:0}
@@ -675,13 +712,18 @@ app.index_string = (
 app.layout = html.Div([
     dcc.Interval(id="tick", interval=15_000, n_intervals=0),
     dcc.Interval(id="boot", interval=3_000, n_intervals=0, max_intervals=25),
-    html.Div(id="root", className="wrap", style={"paddingBottom": "0"}),
-    html.Div(className="wrap", style={"paddingTop": "0", "paddingBottom": "0"}, children=html.Div([
-        html.H3("Live news: last 48h, sorted by impact on gold"),
-        html.Div(id="news-list"),
-        html.Button("See more", id="news-toggle", n_clicks=0, className="btn"),
-    ], className="card", style={"marginTop": "14px"})),
-    html.Div(id="root2", className="wrap", style={"paddingTop": "0"}),
+    html.Div(html.Div([html.Button("●  ON", id="master", n_clicks=0, className="msw on"),
+                       html.Div("", id="master-note", className="mnote")], className="mbar"), className="wrap",
+             style={"paddingBottom": "0", "paddingTop": "10px"}),
+    html.Div([
+        html.Div(id="root", className="wrap", style={"paddingBottom": "0"}),
+        html.Div(className="wrap", style={"paddingTop": "0", "paddingBottom": "0"}, children=html.Div([
+            html.H3("Live news: last 48h, sorted by impact on gold"),
+            html.Div(id="news-list"),
+            html.Button("See more", id="news-toggle", n_clicks=0, className="btn"),
+        ], className="card", style={"marginTop": "14px"})),
+        html.Div(id="root2", className="wrap", style={"paddingTop": "0"}),
+    ], id="shell", className=""),
 ])
 
 # ------------------------------------------------------------------- helpers
@@ -745,12 +787,13 @@ def topbar(updated):
     live = updated is not None
     age = int(time.time() - PUB["ts"]) if PUB["ts"] else None
     stale = age is not None and age > 60
-    label = ("Connecting..." if not live else
+    label = ("⏸ BAND: purana data (updates ruke hue hain)" if not MASTER["on"] else
+             "Connecting..." if not live else
              f"⚠ Signal engine {age}s se ruka hua hai" if stale else
              f"Updated {updated.strftime('%H:%M:%S')} PKT · {age}s pehle")
     return html.Div([
         html.Div(["◆ GOLD PULSE", html.Small(f"XAUUSD LIVE MONITOR · {VERSION}")], className="brand"),
-        html.Div([html.Span(className="dot wait" if (stale or not live) else "dot"), html.Span(label)], className="live"),
+        html.Div([html.Span(className="dot wait" if (stale or not live or not MASTER["on"]) else "dot"), html.Span(label)], className="live"),
     ], className="top")
 
 
@@ -1287,7 +1330,7 @@ def status():
                    decision=res["decision"] if res else None, confidence=round(res["confidence"], 1) if res else None,
                    raw_decision=res.get("raw_decision") if res else None, closed=res.get("closed") if res else None,
                    agreement=res.get("agreement") if res else None, price_check=verif, last_event=ev,
-                   fast_mode=FAST["on"], planet=_planet_status(), telegram={"on": notify.enabled(), **notify.STAT}, monitor=[{k: a[k] for k in ("name", "state", "advice", "pips", "adverse_r")} for a in st["monitor"]],
+                   fast_mode=FAST["on"], master_on=MASTER["on"], planet=_planet_status(), telegram={"on": notify.enabled(), **notify.STAT}, monitor=[{k: a[k] for k in ("name", "state", "advice", "pips", "adverse_r")} for a in st["monitor"]],
                    positioning=st["pos"], backtest=_bt_status(),
                    alerts=[a["text"][:100] for a in st["alerts"][-5:]], ai_calls_24h=ai.calls_24h(), news_count=len(st["news"]),
                    calendar={"mode": cs["mode"], "next": [{"title": e["title"], "in_min": round((e["ts"] - now) / 60)}
@@ -1298,19 +1341,35 @@ def status():
                    threads=sorted(t.name for t in threading.enumerate() if t.daemon))
 
 
+def master_view():
+    """(button text, button class, note, shell class) for the current switch position."""
+    if MASTER["on"]:
+        return "●  ON  (band karne ke liye dabayein)", "msw on", "Chal raha hai. Data, news aur signal live hain.", ""
+    mins = int((time.time() - MASTER["since"]) / 60)
+    return ("○  OFF  (chalane ke liye dabayein)", "msw off",
+            f"BAND ({mins} min se): koi data, news, AI ya API limit use nahi ho rahi. Neeche purana (puraana) data dhundla dikh raha hai.", "dim")
+
+
 @app.callback(Output("root", "children"), Output("news-list", "children"), Output("news-toggle", "children"),
               Output("news-toggle", "className"), Output("root2", "children"), Output("tick", "interval"),
-              Input("tick", "n_intervals"), Input("boot", "n_intervals"), Input("news-toggle", "n_clicks"))
-def update(_t, _b, clicks):
+              Output("master", "children"), Output("master", "className"), Output("master-note", "children"),
+              Output("shell", "className"),
+              Input("tick", "n_intervals"), Input("boot", "n_intervals"), Input("news-toggle", "n_clicks"),
+              Input("master", "n_clicks"))
+def update(_t, _b, clicks, _m):
     try:
-        ensure_workers()
-        if time.time() - PUB["ts"] > 20 and LOCK.acquire(timeout=0.5):
-            LOCK.release()
-            _publish()             # engine thread stalled: compute a fresh signal from the latest data right now
-        return (*build(bool((clicks or 0) % 2)), 5_000 if FAST["on"] else 15_000)
+        if ctx.triggered_id == "master":
+            set_master(not MASTER["on"])
+        mv = master_view()
+        if MASTER["on"]:
+            ensure_workers()
+            if time.time() - PUB["ts"] > 20 and LOCK.acquire(timeout=0.5):
+                LOCK.release()
+                _publish()         # engine thread stalled: compute a fresh signal from the latest data right now
+        return (*build(bool((clicks or 0) % 2)), 5_000 if (FAST["on"] and MASTER["on"]) else 15_000, *mv)
     except Exception as e:  # never show a blank page
         print("build error:", repr(e))
-        return [topbar(None), html.Div(f"Display error: {e}", className="card")], [], "See more", "btn hide", [health_strip()], 15_000
+        return [topbar(None), html.Div(f"Display error: {e}", className="card")], [], "See more", "btn hide", [health_strip()], 15_000, *master_view()
 
 
 if __name__ == "__main__":
