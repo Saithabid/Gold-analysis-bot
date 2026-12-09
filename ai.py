@@ -15,7 +15,7 @@ import data
 CONF_CAP = 90          # never display more than this: nobody can honestly be 99% sure about gold
 AI_STALE_S = 1200      # an AI view older than 20 min is ignored
 DAILY_CAP = int(os.environ.get("GEMINI_DAILY_CAP") or 900)
-STATIC_MODELS = ["gemini-2.5-flash-lite", "gemini-2.5-flash", "gemini-2.0-flash"]
+STATIC_MODELS = ["gemini-3.5-flash-lite", "gemini-3.1-flash-lite", "gemini-3.6-flash", "gemini-3.8-flash"]   # 2.0 is shut down, 2.5 is limited to old users
 _BAD = re.compile(r"preview|exp|tts|image|live|audio|thinking|8b|robotics|computer|embed|vision", re.I)
 _CALLS = deque()       # timestamps of calls in the last 24h
 _COOL = {}             # model -> cooldown until
@@ -51,8 +51,9 @@ def _discover(apikey):
     names = []
     try:
         r = requests.get("https://generativelanguage.googleapis.com/v1beta/models",
-                         params={"key": apikey, "pageSize": 200}, timeout=10)
-        r.raise_for_status()
+                         headers={"x-goog-api-key": apikey}, timeout=10)      # key in a header, never in the URL (errors would leak it)
+        if r.status_code != 200:
+            raise RuntimeError(f"HTTP {r.status_code}: {data.redact(r.text)[:140]}")
         for m in r.json().get("models", []):
             n = m.get("name", "").replace("models/", "")
             if "generateContent" in m.get("supportedGenerationMethods", []) and re.search(r"gemini-.*flash", n) \
@@ -66,7 +67,7 @@ def _discover(apikey):
         return float(m.group(1)) if m else 0.0
 
     names.sort(key=lambda n: (0 if "lite" in n else 1, -ver(n)))   # lite first: biggest free quota
-    _MODELS["list"], _MODELS["t"] = names, (now if names else now - 5.5 * 3600)
+    _MODELS["list"], _MODELS["t"] = names, (now if names else now - 6 * 3600 + 180)
     return names
 
 
@@ -142,7 +143,7 @@ def _panel_call(prompt, apikey):
         try:
             r = requests.post(
                 f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
-                params={"key": apikey},
+                headers={"x-goog-api-key": apikey},
                 json={"systemInstruction": {"parts": [{"text": SYSTEM}]},
                       "contents": [{"parts": [{"text": prompt}]}],
                       "generationConfig": {"temperature": 0.2, "responseMimeType": "application/json"}},
@@ -156,7 +157,7 @@ def _panel_call(prompt, apikey):
             if r.status_code in (400, 403, 404):
                 _COOL[model] = time.time() + 6 * 3600 if r.status_code == 404 else time.time() + 900
                 _WHY[model] = f"HTTP {r.status_code}"
-                last = f"{model}: HTTP {r.status_code} {r.text[:100]}"
+                last = f"{model}: HTTP {r.status_code} {data.redact(r.text)[:110]}"
                 continue
             if r.status_code >= 500:
                 _COOL[model] = time.time() + 120
@@ -181,7 +182,7 @@ def _panel_call(prompt, apikey):
                 raise ValueError("no valid analyst answers")
             return votes
         except Exception as e:
-            last = f"{model}: {e!r}"[:160]
+            last = data.redact(f"{model}: {e!r}")[:160]
             data._err("ai", last)
             if isinstance(e, requests.RequestException):      # timeout / connection problem: skip this model for a while
                 _COOL[model] = time.time() + 300
