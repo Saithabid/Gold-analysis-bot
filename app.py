@@ -23,7 +23,7 @@ import signal_engine
 import signal_state
 import tracker
 
-VERSION = "v8.5"
+VERSION = "v8.5.1"
 PKT = timezone(timedelta(hours=5))
 STATE = {"market": {}, "fred": {}, "news": [], "flow": None, "ai": None, "quotes": {}, "verif": None,
          "event": None, "alerts": [], "monitor": [], "pos": {"cot": None, "mfx": None}, "result": None, "updated": None, "seen": set(), "cal": [], "calstate": None}
@@ -241,7 +241,9 @@ def watchdog():
             running = st["start"] > st["end"]
             limit = WLIMIT.get(name, 90)
             hung = running and now - st["start"] > limit
-            dead = (not running) and st["end"] and now - st["end"] > 300
+            iv_ = st["interval"]
+            every = iv_() if callable(iv_) else iv_
+            dead = (not running) and st["end"] and now - st["end"] > max(300, 3 * every + 120)   # slow jobs (cot/mfx 30 min) are not "dead"
             if (hung or dead) and st["restarts"] < 30:
                 st["restarts"] += 1
                 st["err"] = f"watchdog restart ({'hung' if hung else 'dead'})"
@@ -900,11 +902,11 @@ def hero(res, g, verif, ev, cs=None):
                     (dec == "BUY" and tname == "DOWN") or (dec == "SELL" and tname == "UP") else ""), className="small",
                     style={"marginTop": "-6px", "marginBottom": "10px", "color": "#fff", "opacity": ".9"}))
     if res.get("since") and dec in ("BUY", "SELL") and res.get("entry") and price:
-        mv = price - res["entry"]
-        good = (mv > 0) == (dec == "BUY") and abs(mv) > 0.01
+        mv = (price - res["entry"]) * (1 if dec == "BUY" else -1)      # profit (+) / loss (-) FROM THE SIGNAL'S SIDE (SELL: price up = minus)
+        good = mv > 0.01
         kids.append(html.Div(
             f"Signal {datetime.fromtimestamp(res['since'], PKT).strftime('%H:%M')} se ({dur(time.time() - res['since'])}) · "
-            f"entry {res['entry']:,.2f} · ab {mv:+.2f}$ " + ("(signal sahi chal raha ✔)" if good else "(abhi signal ke khilaf ✖)" if abs(mv) > 0.01 else ""),
+            f"entry {res['entry']:,.2f} · ab {'faida' if mv >= 0 else 'nuqsan'} {mv:+.2f}$ " + ("(signal sahi chal raha ✔)" if good else "(abhi signal ke khilaf ✖)" if mv < -0.01 else ""),
             className="hold"))
     kids += [
         html.Div([
