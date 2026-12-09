@@ -14,16 +14,17 @@ from dash import Dash, Input, Output, dcc, html
 import ai
 import data
 import events
+import monitor
 import notify
 import planet
 import signal_engine
 import signal_state
 import tracker
 
-VERSION = "v8.2.1"
+VERSION = "v8.3"
 PKT = timezone(timedelta(hours=5))
 STATE = {"market": {}, "fred": {}, "news": [], "flow": None, "ai": None, "quotes": {}, "verif": None,
-         "event": None, "alerts": [], "result": None, "updated": None, "seen": set(), "cal": [], "calstate": None}
+         "event": None, "alerts": [], "monitor": [], "pos": {"cot": None, "mfx": None}, "result": None, "updated": None, "seen": set(), "cal": [], "calstate": None}
 REPORTS = events.ReportBook()
 FAST = {"on": False}   # FAST mode = scheduled release (10 min before .. 20 min after) or a fresh shock
 LOCK = threading.Lock()
@@ -94,6 +95,12 @@ def _notify_signal(res):
         if res.get("closed") or d in (None, "NO DATA"):
             return
         if NOTE["sig"] is not None and d != NOTE["sig"]:
+            if LOCK.acquire(timeout=0.5):
+                try:
+                    STATE["alerts"].append({"ts": time.time(), "kind": "signal",
+                                            "text": f"SIGNAL badla: {NOTE['sig']} → {d} (price {res.get('price') or 0:,.2f}, confidence {res.get('confidence', 0):.0f}%)"})
+                finally:
+                    LOCK.release()
             notify.send(f"📊 GOLD SIGNAL: {NOTE['sig']} → {d} | price {res.get('price') or 0:,.2f} | confidence {res.get('confidence', 0):.0f}%"
                         + (f" | {res['reasons'][0]['text']}" if res.get("reasons") else ""))
         NOTE["sig"] = d
@@ -153,7 +160,7 @@ def iv(normal, fast):
 
 WSTAT = {}
 WLIMIT = {"engine": 45, "gold": 60, "others": 120, "twelve": 60, "swiss": 45,
-          "flow": 60, "news": 120, "fred": 90, "calendar": 90, "planet": 60}
+          "flow": 60, "news": 120, "fred": 90, "calendar": 90, "planet": 60, "monitor": 30, "cot": 60, "mfx": 60, "backtest": 30}
 
 
 def _spawn(name):
@@ -259,6 +266,86 @@ def job_planet():
         data._health("planet", None, "TwelveData candles ka intezar")
 
 
+def job_cot():
+    p = data.fetch_cot()
+    if p:
+        with LOCK:
+            STATE["pos"]["cot"] = p
+
+
+def job_mfx():
+    p = data.fetch_myfxbook()
+    with LOCK:
+        STATE["pos"]["mfx"] = p
+
+
+def _backtest_thread():
+    try:
+        planet.BT["running"], planet.BT["err"] = True, ""
+        df = data.td_backfill()
+        if df is None:
+            raise RuntimeError("TwelveData candles nahi hain")
+        planet.BT["res"] = planet.backtest(df)
+    except Exception as e:
+        planet.BT["err"] = data.redact(repr(e))[:140]
+        planet.BT["t_fail"] = time.time()
+        print("backtest error:", planet.BT["err"])
+    finally:
+        planet.BT["running"] = False
+
+
+def job_backtest():
+    """Once per ~12h: pulls ~2 months of 1-minute candles (about 12 credits) and back-tests the planet indicator in a side thread."""
+    if planet.BT["running"] or not data.key("TWELVEDATA_API_KEY") or data.td_history() is None:
+        return
+    r = planet.BT.get("res")
+    if r and time.time() - r["t"] < 12 * 3600:
+        return
+    if time.time() - planet.BT.get("t_fail", 0) < 1800:
+        return
+    threading.Thread(target=_backtest_thread, daemon=True, name="backtest").start()
+
+
+MON = {}
+
+
+def job_monitor():
+    """Watches every active signal; warns (card + Telegram) when a pullback looks like a reversal, or a target / SL zone is reached."""
+    now = time.time()
+    with LOCK:
+        g, res = STATE["market"].get("gold"), STATE["result"]
+    if not g or not res:
+        return
+    price = res.get("price") or g["last"]
+    closes = g["series"]
+    pa = res.get("price_action", 0.0)
+    dec = res.get("decision")
+    trades = []
+    for r in planet.MGR.active():
+        trades.append({"name": f"Planet M{r['tf']} {r['side']}", "side": r["side"], "entry": r["entry"], "risk": r["risk"], "tp1": r["tp1"],
+                       "level": r["level"], "atr": r["atr"], "tp1_hit": r["status"] == "TP1"})
+    if SIG.cur in ("BUY", "SELL") and SIG.entry and not res.get("closed"):
+        trades.append({"name": f"Main signal {SIG.cur}", "side": SIG.cur, "entry": SIG.entry, "risk": monitor.ref_risk(closes, price), "tp1": None})
+    out = [monitor.assess(t, price, closes, pa, dec) for t in trades]
+    with LOCK:
+        STATE["monitor"] = out
+        seen = set()
+        for a in out:
+            k = a["name"] + f"|{a['entry']:.2f}"
+            seen.add(k)
+            st = a["state"]
+            if st in ("OK", "PULLBACK"):
+                MON[k] = st
+                continue
+            if MON.get(k) != st:
+                MON[k] = st
+                txt = (f"{a['name']} (entry {a['entry']:,.2f}, ab {a['pips']:+.0f} pips): {st} - {a['text']}")
+                STATE["alerts"].append({"ts": now, "kind": "monitor", "text": txt})
+                threading.Thread(target=notify.send, args=("🛡 " + txt,), daemon=True).start()
+        for k in [k for k in MON if k not in seen]:
+            MON.pop(k, None)
+
+
 def job_flow():
     fl = data.fetch_orderflow()
     with LOCK:
@@ -304,6 +391,30 @@ def job_calendar():
         NXT["cal"] = time.time() + 600
 
 
+SENT = {"b": None}
+
+
+def _sentiment_shift(now):
+    """News mood (bullish / mixed / bearish) with hysteresis; a change is an alert. Called with LOCK held."""
+    items = STATE["news"]
+    if not items:
+        return
+    avg, _ = signal_engine.score_news(items)
+    cur = SENT["b"]
+    new = cur
+    if cur in (None, "mixed"):
+        new = "bullish" if avg > 0.20 else "bearish" if avg < -0.20 else "mixed"
+    elif cur == "bullish" and avg < 0.10:
+        new = "mixed" if avg > -0.20 else "bearish"
+    elif cur == "bearish" and avg > -0.10:
+        new = "mixed" if avg < 0.20 else "bullish"
+    if cur is not None and new != cur:
+        STATE["alerts"].append({"ts": now, "kind": "sentiment",
+                                "text": f"NEWS MOOD badal gaya: {cur} → {new} (score {avg:+.2f}, {len(items)} headlines)"})
+        threading.Thread(target=notify.send, args=(f"🌡 GOLD NEWS MOOD: {cur} → {new} (score {avg:+.2f})",), daemon=True).start()
+    SENT["b"] = new
+
+
 ALERT_KEEP_S = 6 * 3600
 LATCH = {}   # market-move kind -> last time it fired
 
@@ -347,16 +458,17 @@ def job_engine():
             STATE["event"] = {"ts": now, "reasons": evs[:3], "big": _is_big(evs, STATE["market"].get("gold"))}
             for e in evs:
                 if e.startswith(("Breaking:", "Data/Fed news:")):
-                    STATE["alerts"].append({"ts": now, "text": e})
+                    STATE["alerts"].append({"ts": now, "kind": "news", "text": e})
         live = cs.get("live") or []
         for e in live:                                    # a scheduled release (CPI, FOMC, ...) has just come out
             k = "rel-" + str(e.get("key"))
             if k not in STATE["seen"]:
                 STATE["seen"].add(k)
-                STATE["alerts"].append({"ts": now, "text": f"RELEASE: {e['title']} abhi aaya (forecast {e.get('forecast') or '-'}, pichla {e.get('previous') or '-'})"})
+                STATE["alerts"].append({"ts": now, "kind": "release", "text": f"RELEASE: {e['title']} abhi aaya (forecast {e.get('forecast') or '-'}, pichla {e.get('previous') or '-'})"})
                 evs = list(evs) + [f"RELEASE: {e['title']}"]
         STATE["alerts"][:] = [a for a in STATE["alerts"] if now - a["ts"] < ALERT_KEEP_S][-30:]
-        fresh_alerts = [a["text"] for a in STATE["alerts"] if now - a["ts"] < 8]
+        _sentiment_shift(now)
+        fresh_alerts = [a["text"] for a in STATE["alerts"] if now - a["ts"] < 8 and a.get("kind") in ("news", "release")]
         ev, ai_view, g = STATE["event"], STATE["ai"], STATE["market"].get("gold")
     for t in fresh_alerts:
         notify.send("📰 GOLD ALERT: " + t)
@@ -378,7 +490,8 @@ WORKERS = (("gold", iv(15, 5), job_gold), ("others", iv(60, 15), job_others),
            ("twelve", 180, job_twelve), ("swiss", iv(20, 8), job_swiss),
            ("flow", iv(60, 20), job_flow), ("news", iv(15, 10), job_news), ("fred", 60, job_fred),
            ("calendar", 60, job_calendar), ("engine", iv(5, 2), job_engine),
-           ("planet", 20, job_planet))
+           ("planet", 20, job_planet), ("monitor", 15, job_monitor),
+           ("cot", 1800, job_cot), ("mfx", 300, job_mfx), ("backtest", 600, job_backtest))
 BOOT = {"pid": None, "wd": None, "lock": threading.Lock()}
 
 
@@ -562,7 +675,7 @@ CAT_COLORS = {"India/Nifty": "#f472b6", "Gold": "#f5b301", "Fed/Macro": "#38bdf8
               "Russia/Ukraine": "#a78bfa", "USA Politics": "#2dd4bf"}
 HEALTH_LABELS = [("gold", "Gold feed"), ("td", "TwelveData"), ("sq", "Swissquote"), ("market", "Market data"),
                  ("news", "News"), ("fred", "Fed"), ("cal", "Calendar"), ("flow", "Order flow"), ("ai", "AI analysts"),
-                 ("planet", "Planet indicator")]
+                 ("planet", "Planet indicator"), ("cot", "CFTC COT"), ("mfx", "Myfxbook")]
 
 
 def _cls(v, eps=0.005):
@@ -816,9 +929,13 @@ def _ago_txt(sec):
     return f"{dur(sec)} pehle"
 
 
+def _pips(d):
+    return abs(d) / planet.PIP
+
+
 def planet_card(price=None):
-    """Sun + All Planets Reversal indicator. Per timeframe: one calm indigo signal box (entry / SL / TP1 / TP2, time) and a side list
-    of the last 24 hours' results. Older results drop out by themselves."""
+    """Sun + All Planets Reversal indicator. One calm indigo signal box (entry / SL / TP1 / TP2 with pips and a profit-booking plan),
+    a side list of the last 24 hours' results, and the shadow / back-test comparison of the TP/SL profiles."""
     try:
         v = planet.MGR.view(price)
     except Exception as e:
@@ -842,18 +959,21 @@ def planet_card(price=None):
             else:
                 badge, bcls = {"TP1": ("TP1 HIT ✔", "win"), "TP2": ("TP2 HIT ✔✔", "win"), "SL": ("SL HIT ✖", "loss"),
                                "EXP": ("Khatam (24h)", "late")}[L["status"]]
-            sl_note = "Entry par (breakeven)" if L["status"] in ("TP1", "TP2") else f"{abs(L['entry'] - L['sl']):.1f} door"
+            sl_note = "Entry par (breakeven)" if L["status"] in ("TP1", "TP2") else f"{_pips(L['entry'] - L['sl']):.0f} pips"
             rows = [("Entry", _fp(L["entry"]), "yahan se", "e"), ("Stop loss", _fp(L["sl"]), sl_note, "s"),
-                    ("TP 1", _fp(L["tp1"]), f"{abs(L['tp1'] - L['entry']):.1f} door", "t"),
-                    ("TP 2", _fp(L["tp2"]), f"{abs(L['tp2'] - L['entry']):.1f} door", "t")]
+                    ("TP 1", _fp(L["tp1"]), f"+{_pips(L['tp1'] - L['entry']):.0f} pips", "t"),
+                    ("TP 2", _fp(L["tp2"]), f"+{_pips(L['tp2'] - L['entry']):.0f} pips", "t")]
             kids = [html.Div([html.Span(f"M{tf}", className="pbt"), html.Span(badge, className=f"pbadge {bcls}")], className="pbtop"),
                     html.Div(f"{'▲ BUY' if buy else '▼ SELL'}", className="pbig"),
                     html.Div([html.B(datetime.fromtimestamp(L["t_sig"], PKT).strftime("%d %b, %H:%M PKT")), f" · {_ago_txt(age)}"], className="pbwhen"),
                     html.Div(f"M{tf} candle band hone par signal bana", className="pbs"),
                     html.Div([html.Div([html.Span(n, className="pk"), html.B(val), html.Span(nt, className="pn")], className=f"prow2 {c}")
-                              for n, val, nt, c in rows], className="prows2")]
+                              for n, val, nt, c in rows], className="prows2"),
+                    html.Div(f"Profit booking: TP1 ({_pips(L['tp1'] - L['entry']):.0f} pips) par aadha band, SL entry par; baqi TP2 ({_pips(L['tp2'] - L['entry']):.0f} pips) par.",
+                             className="pbs"),
+                    html.Div("1 pip = $0.10 price move (100 pips = $10)", className="pbs")]
             if L["status"] == "OPEN" and price:
-                kids.append(html.Div(f"Abhi price {_fp(price)} · entry se {price - L['entry']:+.1f}", className="pbs"))
+                kids.append(html.Div(f"Abhi price {_fp(price)} · entry se {(price - L['entry']) / planet.PIP:+.0f} pips", className="pbs"))
             if L.get("way"):
                 kids.append(html.Div("TP planet line se pehle rakha hai (wahan price ruk sakta hai).", className="pbs"))
             box = html.Div(kids, className="pbox2")
@@ -861,41 +981,118 @@ def planet_card(price=None):
                           html.B({"TP1": "TP1 ✔", "TP2": "TP2 ✔✔", "SL": "SL ✖", "EXP": "khatam", "OPEN": "chal raha"}[r["status"]],
                                  className="pr " + ("w" if r["status"] in ("TP1", "TP2") else "l" if r["status"] == "SL" else "o"))],
                          className="plrow") for r in t["recent"]]
+        sh = t.get("shadow") or {}
+        shl = [html.Div([html.Span(n), html.B(f"{x['win_pct']:.0f}% · {x['net_r']:+.1f}R · {x['n']}") if x["n"] else html.B("-")], className="plrow")
+               for n, x in sh.items()]
         side = html.Div([html.Div(f"M{tf} · pichle 24 ghante", className="plh"),
                          html.Div([html.Span([html.B(str(s_["wins"])), " TP"], className="plsum w"),
                                    html.Span([html.B(str(s_["sl"])), " SL"], className="plsum l"),
                                    html.Span(f"{s_['win_pct']:.0f}% jeet" if s_["win_pct"] is not None else "-", className="plsum")],
                                   className="plsums"),
                          html.Div(hist if hist else html.Div("Abhi koi nahi", className="pbs"), className="pllist"),
-                         html.Div(f"Net {s_['net_r']:+.1f}R", className="pbs") if s_["resolved"] else None], className="pside2")
+                         html.Div(f"Net {s_['net_r']:+.1f}R", className="pbs") if s_["resolved"] else None,
+                         html.Div("SL/TP profile test (24h, live)", className="plh", style={"marginTop": "12px"}),
+                         html.Div(shl, className="pllist"),
+                         html.Div(f"Dikhaya ja raha: {t['prof']} · format: jeet% · net R · trades", className="pbs")], className="pside2")
         blocks.append(html.Div([box, side], className="pblock"))
+    bt = v.get("bt")
+    if bt:
+        cur = planet.PINE["cooldown"]
+        lines = []
+        for cd in sorted({x["cd"] for x in bt["rows"]}, reverse=True):
+            xs = [x for x in bt["rows"] if x["cd"] == cd]
+            best = max(xs, key=lambda x: x["net_r"])
+            lines.append(html.Div([html.Span(f"cooldown {cd} bar{'  (abhi)' if cd == cur else ''}"),
+                                   html.B(f"{xs[0]['per_day']:.1f} signal/din · behtar profile {best['prof']}: "
+                                          f"{(best['win_pct'] or 0):.0f}% · {best['net_r']:+.1f}R ({best['n']} trades)")], className="plrow"))
+        blocks.append(html.Div([html.Div(f"Back-test: pichle ~{bt['days']:.0f} trading din ({bt['bars']} M15 candles)", className="plh"),
+                                html.Div(lines, className="pllist"),
+                                html.Div("Cooldown kam karne se signal zyada aate hain (Render mein PLANET_COOLDOWN daal kar badal sakte hain), "
+                                         "lekin sirf tab jab yahan net R behtar ho. Past ka nateeja future ki guarantee nahi.", className="pbs")],
+                               className="pside2", style={"marginBottom": "12px"}))
+    elif v.get("bt_running"):
+        blocks.append(html.Div("Back-test chal raha hai (purani candles aa rahi hain)...", className="small"))
+    elif v.get("bt_err"):
+        blocks.append(html.Div(f"Back-test: {v['bt_err']}", className="small"))
     note = ("TradingView indicator ka hu-ba-hu port. Signal candle band hone ke baad aata hai (3 min tak der ho sakti hai). "
-            f"SL planet line se {planet.SL_BUF_ATR} ATR bahar, TP1 {planet.TP1_R}R, TP2 {planet.TP2_R}R, aur agar rastay mein planet line ho to TP uss se pehle. "
-            "TP1 hit ke baad SL entry par aa jata hai. Fehrist 24 ghante baad khud hat jati hai. Guarantee nahi, financial advice nahi.")
+            "TP planet line se pehle ruk jata hai; TP1 hit ke baad SL entry par aa jata hai. Fehrist 24 ghante baad khud hat jati hai. "
+            "Guarantee nahi, financial advice nahi.")
     if v["err"]:
         note += f" Error: {v['err']}"
     return html.Div([html.H3("Sun + Planets: Entry / TP / SL"), *blocks, html.Div(note, className="small")], className="card")
 
 
 def alert_card(alerts):
-    """Breaking headlines / data releases of the last 3 hours (stay visible, unlike the 10-minute banner)."""
+    """Breaking headlines, data releases, news-mood shifts, signal changes and trade warnings of the last 3 hours."""
     now = time.time()
-    rows = [a for a in alerts if now - a["ts"] < 3 * 3600][::-1][:4]
+    rows = [a for a in alerts if now - a["ts"] < 3 * 3600][::-1][:6]
     if not rows:
         return None
     items = []
     for a in rows:
-        t = a["text"]
-        bull = "(bullish for gold)" in t
-        bear = "(bearish for gold)" in t
-        cls = "up" if bull else "down" if bear else "flat"
-        mark = "▲" if bull else "▼" if bear else "●"
+        t, kind = a["text"], a.get("kind", "news")
+        bull, bear = "(bullish for gold)" in t, "(bearish for gold)" in t
+        if kind == "monitor":
+            cls, label = "down", "⚠ Trade warning"
+        elif kind == "sentiment":
+            cls, label = "flat", "🌡 News mood"
+        elif kind == "signal":
+            cls, label = "flat", "📊 Signal"
+        elif kind == "release":
+            cls, label = "flat", "● Data release"
+        else:
+            cls = "up" if bull else "down" if bear else "flat"
+            label = f"{'▲' if bull else '▼' if bear else '●'} {'Gold ke liye acha' if bull else 'Gold ke liye bura' if bear else 'Zaroori khabar'}"
         title = re.sub(r"^(Breaking: |Data/Fed news: )", "", t).replace(" (bullish for gold)", "").replace(" (bearish for gold)", "")
-        items.append(html.Div([html.Div([html.Span(f"{mark} {'Gold ke liye acha' if bull else 'Gold ke liye bura' if bear else 'Zaroori khabar'}",
-                                                   className=f"pill {cls}"),
+        items.append(html.Div([html.Div([html.Span(label, className=f"pill {cls}"),
                                          html.Span(f"{datetime.fromtimestamp(a['ts'], PKT).strftime('%H:%M')} PKT · {ago(a['ts'])} pehle")], className="nmeta"),
                                html.Div(title, style={"fontSize": "14px", "fontWeight": "600", "lineHeight": "1.35"})], className="nitem"))
-    return html.Div([html.H3("News alert"), *items], className="card")
+    return html.Div([html.H3("Alerts (khabar / mood / signal / trade)"), *items], className="card")
+
+
+_MSTYLE = {"OK": ("up", "THEEK"), "PULLBACK": ("up", "PULLBACK: HOLD"), "CAUTION": ("flat", "EHTIYAT: HOLD"),
+           "REVERSAL": ("down", "REVERSAL: EXIT"), "SLZONE": ("down", "SL ZONE: EXIT"), "TARGET": ("up", "TARGET: PROFIT BOOK"),
+           "BREAKEVEN": ("flat", "ENTRY PAR EXIT")}
+
+
+def monitor_card(mon):
+    """Live health of every active signal: pullback (hold) or reversal (exit)."""
+    if not mon:
+        return None
+    items = []
+    for a in mon:
+        cls, lab = _MSTYLE.get(a["state"], ("flat", a["state"]))
+        kids = [html.Div([html.Span(lab, className=f"pill {cls}"), html.Span(f"{a['name']} · entry {_fp(a['entry'])} · ab {_fp(a['price'])}")], className="nmeta"),
+                html.Div(f"{a['pips']:+.0f} pips · {a['adverse_r']:.2f}R khilaf" if a["move"] < 0 else f"{a['pips']:+.0f} pips profit",
+                         style={"fontSize": "16px", "fontWeight": "700", "margin": "4px 0"}),
+                html.Div(a["text"], className="small", style={"marginTop": "2px"})]
+        kids += [html.Div("• " + e, className="small", style={"marginTop": "2px"}) for e in a["evidence"]]
+        items.append(html.Div(kids, className="nitem"))
+    return html.Div([html.H3("Active signals monitor"), *items,
+                     html.Div("Rules: pullback = chhota naqsan bina ulat-palat ke saboot ke; reversal = kam az kam 2 saboot (setup toota, momentum, "
+                              "main signal ulta, gold ki chaal ulti). Yeh andaza hai, guarantee nahi.", className="small")], className="card")
+
+
+def pos_card(pos):
+    """Big speculators (CFTC COT, weekly) and retail crowd (Myfxbook). Information only: NOT part of the signal score."""
+    pos = pos or {}
+    cot, mfx = pos.get("cot"), pos.get("mfx")
+    if not cot and not mfx:
+        return None
+    kids = []
+    if cot:
+        d = cot.get("d_net")
+        kids.append(html.Div([html.Span("CFTC COT (bade funds)", className="pill flat"),
+                              html.Span(f" report {cot['date']}")], className="nmeta"))
+        kids.append(html.Div(f"Net long {cot['net']:,} contracts" + (f" ({d:+,} is hafte)" if d is not None else "") +
+                             f" · long {cot['long_pct']:.0f}% / short {100 - cot['long_pct']:.0f}%",
+                             style={"fontSize": "14px", "fontWeight": "600", "margin": "4px 0"}))
+    if mfx:
+        kids.append(html.Div([html.Span("Myfxbook (retail traders)", className="pill flat")], className="nmeta", style={"marginTop": "10px"}))
+        kids.append(html.Div(f"Long {mfx['long_pct']:.0f}% / Short {mfx['short_pct']:.0f}%",
+                             style={"fontSize": "14px", "fontWeight": "600", "margin": "4px 0"}))
+    kids.append(html.Div("Sirf maloomat: COT har hafte aata hai, retail crowd aksar ulta chalti hai. Signal ke score mein shamil nahi.", className="small"))
+    return html.Div([html.H3("Positioning"), *kids], className="card")
 
 
 # --------------------------------------------------------------------- build
@@ -998,7 +1195,7 @@ def build(expanded=False):
         ], className="frow"))
     factors = html.Div([html.H3("Why this signal"), *rows], className="card")
 
-    left = [c for c in (hero(res, g, verif, ev, cs), alert_card(st["alerts"]), meter, flow) if c is not None]
+    left = [c for c in (hero(res, g, verif, ev, cs), alert_card(st["alerts"]), monitor_card(st["monitor"]), pos_card(st["pos"]), meter, flow) if c is not None]
     right = [c for c in (chart, planet_card(g["last"] if g else None), cal_card(cs), report_card(), factors, record_card()) if c is not None]
     root = [top, html.Div([html.Div(left, className="col"), html.Div(right, className="col")], className="cols"),
             html.H3("Market data (original sources)", style={"margin": "18px 4px 10px", "fontSize": "12px", "letterSpacing": "1.4px",
@@ -1007,6 +1204,13 @@ def build(expanded=False):
     news, extra = news_items(res, expanded, st["news"])
     label = "See less" if expanded else f"See more ({extra})"
     return root, news or html.Div("Abhi koi news nahi (48h).", className="small"), label, "btn" if extra else "btn hide", [health_strip(), foot]
+
+
+def _bt_status():
+    r = planet.BT.get("res")
+    return {"running": planet.BT["running"], "err": planet.BT["err"],
+            "rows": [{k: (round(x[k], 2) if isinstance(x[k], float) else x[k]) for k in ("cd", "prof", "n", "win_pct", "net_r", "per_day")}
+                     for x in r["rows"]] if r else None, "days": round(r["days"]) if r else None}
 
 
 def _planet_status():
@@ -1034,7 +1238,8 @@ def status():
                    decision=res["decision"] if res else None, confidence=round(res["confidence"], 1) if res else None,
                    raw_decision=res.get("raw_decision") if res else None, closed=res.get("closed") if res else None,
                    agreement=res.get("agreement") if res else None, price_check=verif, last_event=ev,
-                   fast_mode=FAST["on"], planet=_planet_status(), telegram={"on": notify.enabled(), **notify.STAT},
+                   fast_mode=FAST["on"], planet=_planet_status(), telegram={"on": notify.enabled(), **notify.STAT}, monitor=[{k: a[k] for k in ("name", "state", "advice", "pips", "adverse_r")} for a in st["monitor"]],
+                   positioning=st["pos"], backtest=_bt_status(),
                    alerts=[a["text"][:100] for a in st["alerts"][-5:]], ai_calls_24h=ai.calls_24h(), news_count=len(st["news"]),
                    calendar={"mode": cs["mode"], "next": [{"title": e["title"], "in_min": round((e["ts"] - now) / 60)}
                                                          for e in cs["next"][:4]]} if cs else None,
