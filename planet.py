@@ -28,7 +28,7 @@ PINE = {
     "auto_tf_scale": True,        # autoTfScale
     "hit_tol": 1.0,               # hitTolPts   (only used when auto_tf_scale is False)
     "rev_move": 2.0,              # revMovePts  (only used when auto_tf_scale is False)
-    "cooldown": 12,               # cooldownBars
+    "cooldown": int(os.environ.get("PLANET_COOLDOWN", "12") or 12),   # cooldownBars (Pine default 12 = 3 hours on M15; env PLANET_COOLDOWN overrides)
     "only_time_zone": False,      # onlyTimeZone
     "tz": "Asia/Dubai",           # tzName
     "hr1": 17, "hr2": 20,         # hr1 / hr2
@@ -48,7 +48,16 @@ TP2_R = 2.0               # TP2 = entry + 2.0 x risk
 LINE_GAP_ATR = 0.1        # "flexible" targets: if a planetary line sits before a target, the target moves to just before the line
 MIN_TP1_R = 0.6           # ...but TP1 is never pulled closer than 0.6 x risk
 HOLD_S = 24 * 3600        # the side list and statistics only show the last 24 hours
-CFG_VER = "v8.1"          # rows saved with other settings are dropped on load
+CFG_VER = "v8.3"          # rows saved with other settings are dropped on load
+# TP/SL profiles (all run side by side on every signal; the dashboard shows one, the others are kept as a live "shadow test")
+PROFILES = {
+    "tight": {"buf": 0.5, "minr": 0.8, "tp1": 1.0, "tp2": 2.0},   # SL close to the line (v8.1 behaviour): hit most often
+    "wide": {"buf": 1.0, "minr": 1.2, "tp1": 1.0, "tp2": 2.0},    # SL 1 ATR beyond the line: survives normal gold noise better
+    "far": {"buf": 1.0, "minr": 1.2, "tp1": 1.5, "tp2": 3.0},     # same SL, bigger targets
+}
+DEFAULT_PROFILE = "wide"
+PIP = 0.10                # 1 pip of gold = $0.10 (10 pips = $1, 100 pips = $10)
+MIN_BT_TRADES = 30        # a profile is only chosen from the backtest when it has at least this many finished trades
 EXPIRE_S = 24 * 3600      # a signal that touched neither TP1 nor SL within 24h is marked expired
 KEEP_ROWS = 800
 LOG_PATH = os.environ.get("PLANET_LOG_PATH", "planet_log.json")
@@ -168,25 +177,26 @@ class Engine:
 
 
 # ====================================================================== PART 2: TP / SL
-def make_trade(sig):
+def make_trade(sig, prof=None):
     """Entry = close of the signal candle (the indicator confirms on the candle close).
     SL sits beyond the planetary line and the signal candle's extreme (SL_BUF_ATR x ATR further), never closer than MIN_RISK_ATR x ATR.
     TP1 = entry +/- TP1_R x risk, TP2 = entry +/- TP2_R x risk. Also reports the nearest planetary lines around entry."""
+    p = prof or {"buf": SL_BUF_ATR, "minr": MIN_RISK_ATR, "tp1": TP1_R, "tp2": TP2_R}
     c, atr, lvl, levels = sig["c"], sig["atr"], sig["level"], sig["levels"]
     if sig["side"] == 1:
-        sl = min(lvl, sig["l"]) - SL_BUF_ATR * atr
+        sl = min(lvl, sig["l"]) - p["buf"] * atr
         risk = c - sl
-        if risk < MIN_RISK_ATR * atr:
-            risk = MIN_RISK_ATR * atr
+        if risk < p["minr"] * atr:
+            risk = p["minr"] * atr
             sl = c - risk
-        tp1, tp2 = c + TP1_R * risk, c + TP2_R * risk
+        tp1, tp2 = c + p["tp1"] * risk, c + p["tp2"] * risk
     else:
-        sl = max(lvl, sig["h"]) + SL_BUF_ATR * atr
+        sl = max(lvl, sig["h"]) + p["buf"] * atr
         risk = sl - c
-        if risk < MIN_RISK_ATR * atr:
-            risk = MIN_RISK_ATR * atr
+        if risk < p["minr"] * atr:
+            risk = p["minr"] * atr
             sl = c + risk
-        tp1, tp2 = c - TP1_R * risk, c - TP2_R * risk
+        tp1, tp2 = c - p["tp1"] * risk, c - p["tp2"] * risk
     above = [x for x in levels if x > c]
     below = [x for x in levels if x < c]
     line_up = min(above) if above else None
@@ -219,7 +229,7 @@ def resolve(row, df1, now):
         return False
     start = pd.Timestamp(row["t_sig"], unit="s", tz="UTC")
     stop = pd.Timestamp(row["t_sig"] + EXPIRE_S, unit="s", tz="UTC")
-    seg = df1.loc[(df1.index >= start) & (df1.index < stop)]
+    seg = df1.iloc[df1.index.searchsorted(start):df1.index.searchsorted(stop)]
     buy = row["side"] == "BUY"
     status, done = "OPEN", False
     for hi, lo in zip(seg["high"].values, seg["low"].values):
@@ -261,6 +271,86 @@ def stats_of(rows):
     return {"n": len(rs), "wins": wins, "tp2": c["TP2"], "sl": loss, "open": c["OPEN"], "exp": c["EXP"],
             "resolved": resolved, "win_pct": wins / resolved * 100 if resolved else None,
             "net_r": net, "live": sum(1 for r in rs if r.get("live"))}
+
+
+def resolve_alts(row, df1, now):
+    """The same signal tracked with every TP/SL profile (shadow test). Returns True if anything changed."""
+    ch = False
+    for name, a in (row.get("alts") or {}).items():
+        t = {"side": row["side"], "t_sig": row["t_sig"], "entry": row["entry"], "sl": a["sl"], "tp1": a["tp1"], "tp2": a["tp2"],
+             "status": a["status"], "final": a["final"]}
+        if resolve(t, df1, now):
+            a["status"], a["final"] = t["status"], t["final"]
+            ch = True
+    return ch
+
+
+def shadow_stats(rows):
+    """Win % / net R per profile over the given rows (finished trades only)."""
+    out = {}
+    for name in PROFILES:
+        wins = loss = 0
+        net = 0.0
+        for r in rows:
+            a = (r.get("alts") or {}).get(name)
+            if not a or r.get("warm"):
+                continue
+            risk = abs(r["entry"] - a["sl"])
+            if a["status"] in ("TP1", "TP2") and risk > 0:
+                wins += 1
+                net += abs(a["tp1"] - r["entry"]) / risk
+            elif a["status"] == "SL":
+                loss += 1
+                net -= 1.0
+        n = wins + loss
+        out[name] = {"wins": wins, "sl": loss, "n": n, "win_pct": wins / n * 100 if n else None, "net_r": net,
+                     "avg_pips": sum(abs(r["entry"] - r["alts"][name]["sl"]) for r in rows if r.get("alts") and not r.get("warm")) / max(1, len([r for r in rows if r.get("alts") and not r.get("warm")])) / PIP}
+    return out
+
+
+def backtest(df1, cooldowns=(12, 6, 3), tf=15):
+    """Runs the indicator over a long 1-minute history with several cooldowns and all TP/SL profiles.
+    Returns {"days", "bars", "rows": [{cd, prof, n, wins, sl, win_pct, net_r, per_day}]}. Uses the same Engine/make_trade/resolve as live."""
+    bars = closed_bars(df1, tf)
+    days = max(1.0, (df1.index[-1] - df1.index[0]).total_seconds() / 86400 * 5 / 7)       # trading days (weekends have no candles)
+    end = df1.index[-1].timestamp()
+    res = []
+    for cd in cooldowns:
+        eng = Engine(tf, dict(PINE, cooldown=cd))
+        sigs = []
+        for ts, b in zip(bars.index, bars.itertuples(index=False)):
+            sg = eng.feed(ts, float(b.open), float(b.high), float(b.low), float(b.close))
+            if sg:
+                sigs.append(sg)
+        rows = []
+        for sg in sigs[1:]:                               # first signal after warm-up is skipped, like live
+            t_sig = sg["ts"] + tf * 60
+            row = {"side": "BUY" if sg["side"] == 1 else "SELL", "t_sig": t_sig, "entry": sg["c"], "alts": {}}
+            for name, p in PROFILES.items():
+                tr = make_trade(sg, p)
+                row["alts"][name] = {"sl": tr["sl"], "tp1": tr["tp1"], "tp2": tr["tp2"], "status": "OPEN", "final": False}
+            resolve_alts(row, df1, end)
+            rows.append(row)
+        sh = shadow_stats(rows)
+        for name in PROFILES:
+            x = sh[name]
+            res.append({"cd": cd, "prof": name, "n": x["n"], "wins": x["wins"], "sl": x["sl"], "win_pct": x["win_pct"],
+                        "net_r": x["net_r"], "signals": len(rows), "per_day": len(rows) / days})
+    return {"days": days, "bars": len(bars), "rows": res, "t": time.time()}
+
+
+BT = {"res": None, "running": False, "err": ""}
+
+
+def best_profile():
+    """Profile used for NEW signals: the best net-R profile of the backtest at the current cooldown (needs enough finished trades and a
+    positive result), otherwise DEFAULT_PROFILE."""
+    r = BT.get("res")
+    if r:
+        cand = [x for x in r["rows"] if x["cd"] == PINE["cooldown"] and x["n"] >= MIN_BT_TRADES and x["net_r"] > 0]
+        if cand:
+            return max(cand, key=lambda x: x["net_r"])["prof"]
+    return DEFAULT_PROFILE
 
 
 def closed_bars(df1, tf_min):
@@ -326,8 +416,14 @@ class Manager:
                         if rid in self.ids:
                             continue
                         t_sig = sig["ts"] + tf * 60
-                        tr = make_trade(sig)
+                        prof = best_profile()
+                        tr = make_trade(sig, PROFILES[prof])
+                        alts = {}
+                        for pn, pp in PROFILES.items():
+                            ta = make_trade(sig, pp)
+                            alts[pn] = {"sl": ta["sl"], "tp1": ta["tp1"], "tp2": ta["tp2"], "status": "OPEN", "final": False}
                         self.rows.append({
+                            "prof": prof, "alts": alts,
                             "id": rid, "tf": tf, "side": "BUY" if sig["side"] == 1 else "SELL", "planet": sig["planet"],
                             "level": sig["level"], "ts": sig["ts"], "t_sig": t_sig, "atr": sig["atr"],
                             "entry": tr["entry"], "sl": tr["sl"], "tp1": tr["tp1"], "tp2": tr["tp2"], "risk": tr["risk"],
@@ -339,6 +435,8 @@ class Manager:
                 for r in self.rows:
                     if resolve(r, df1, now):
                         changed = True
+                    if resolve_alts(r, df1, now):
+                        changed = True
                 self.err = ""
             except Exception as e:                    # never take the dashboard down
                 self.err = repr(e)[:160]
@@ -349,6 +447,11 @@ class Manager:
                 self.rows = self.rows[-KEEP_ROWS:]
             if changed:
                 self._save()
+
+    def active(self):
+        """Signals that are still running (not finished): copies, newest last."""
+        with self.lock:
+            return [dict(r) for r in self.rows if not r.get("final")]
 
     def new_live(self):
         """Fresh live signals that were not announced yet (for the phone alert). History rebuilt after a restart is never announced."""
@@ -376,9 +479,10 @@ class Manager:
                 out.append({"tf": tf, "bars": eng.n, "ready": eng.n >= PINE["lookback"] + 1,
                             "last": dict(allr[-1]) if allr else None,
                             "recent": [dict(r) for r in rows[-14:][::-1]],
-                            "stats": stats_of(rows), "near_up": up, "near_dn": dn,
+                            "stats": stats_of(rows), "near_up": up, "near_dn": dn, "shadow": shadow_stats(rows),
+                            "prof": best_profile(),
                             "last_bar": eng.last_ts.timestamp() if eng.last_ts is not None else None})
-            return {"tfs": out, "err": self.err, "updated": self.updated}
+            return {"tfs": out, "err": self.err, "updated": self.updated, "bt": BT.get("res"), "bt_running": BT["running"], "bt_err": BT["err"]}
 
 
 MGR = Manager()
