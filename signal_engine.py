@@ -136,7 +136,8 @@ def compute(market, fred, news_items, flow):
     if g and abs(pa) >= MOM_PA:
         sg = 1 if pa > 0 else -1
         p15, p1, p4 = g.get("pct_15m", 0.0), g["pct_1h"], g.get("pct_4h", 0.0)
-        if (p15 * sg >= MOM_15M and p1 * sg >= MOM_1H and p4 * sg > -0.25 and score * sg < MOM_FLOOR):
+        if (p15 * sg >= MOM_15M and p1 * sg >= MOM_1H and p4 * sg > -0.25 and g.get("pct_5m", 0.0) * sg > -0.03
+                and score * sg < MOM_FLOOR):          # not while the last 5 minutes already bounce back (do not chase)
             score = sg * MOM_FLOOR          # gold itself has been moving one way for an hour: at least a light signal that way
             mom = True
 
