@@ -728,7 +728,7 @@ def fetch_cot():
         return _POS["cot"]
     try:
         r = guarded_get("cftc", "https://publicreporting.cftc.gov/resource/72hh-3qpy.json",
-                        params={"cftc_contract_market_code": "088691", "$order": "report_date_as_yyyy_mm_dd DESC", "$limit": "3"},
+                        params={"cftc_contract_market_code": "088691", "$order": "report_date_as_yyyy_mm_dd DESC", "$limit": "14"},
                         total=20, read=15)
         r.raise_for_status()
         rows = r.json()
@@ -740,7 +740,8 @@ def fetch_cot():
         a = rows[0]
         lo, sh = int(float(a["m_money_positions_long_all"])), int(float(a["m_money_positions_short_all"]))
         out = {"date": str(a["report_date_as_yyyy_mm_dd"])[:10], "long": lo, "short": sh, "net": lo - sh,
-               "d_net": (net(a) - net(rows[1])) if len(rows) > 1 else None, "long_pct": lo / (lo + sh) * 100 if lo + sh else 50.0}
+               "d_net": (net(a) - net(rows[1])) if len(rows) > 1 else None, "long_pct": lo / (lo + sh) * 100 if lo + sh else 50.0,
+               "hist": [(str(x["report_date_as_yyyy_mm_dd"])[:10], net(x)) for x in reversed(rows)]}   # oldest -> newest
         _POS["cot"], _POS["cot_t"] = out, now
         _health("cot", True, f"COT {out['date']} net {out['net']:,}")
         return out
