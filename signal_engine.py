@@ -76,6 +76,7 @@ def _tanh(x, scale):
 
 W_MOM, W_TREND = 0.20, 0.15      # price action = 35% of the score (was 15%): the market itself is the best witness
 FLAT_15M, FLAT_1H, FLAT_DAMP = 0.05, 0.15, 0.55      # gold flat (sideways) in the last hour: halve the call, it needs a real move to be sure
+MOM_PA, MOM_1H, MOM_15M, MOM_FLOOR = 0.30, 0.20, 0.04, 0.15   # a clear 1-hour move must not be talked down to WAIT by slow daily macro numbers
 VETO_START, VETO_SPAN, VETO_MAX = 0.45, 0.35, 0.75   # strong price action against the call shrinks the score by up to 75%
 
 
@@ -131,6 +132,14 @@ def compute(market, fred, news_items, flow):
         score *= 1 - VETO_MAX * min(1.0, (abs(pa) - VETO_START) / VETO_SPAN)
         veto = True
 
+    mom = False
+    if g and abs(pa) >= MOM_PA:
+        sg = 1 if pa > 0 else -1
+        p15, p1, p4 = g.get("pct_15m", 0.0), g["pct_1h"], g.get("pct_4h", 0.0)
+        if (p15 * sg >= MOM_15M and p1 * sg >= MOM_1H and p4 * sg > -0.25 and score * sg < MOM_FLOOR):
+            score = sg * MOM_FLOOR          # gold itself has been moving one way for an hour: at least a light signal that way
+            mom = True
+
     if score >= 0.12:
         decision = "BUY"
     elif score <= -0.12:
@@ -139,7 +148,7 @@ def compute(market, fred, news_items, flow):
         decision = "NEUTRAL"
 
     flat = False
-    if g and not veto and abs(g.get("pct_15m", 0.0)) < FLAT_15M and abs(g["pct_1h"]) < FLAT_1H:
+    if g and not veto and not mom and abs(g.get("pct_15m", 0.0)) < FLAT_15M and abs(g["pct_1h"]) < FLAT_1H:
         # Price is going nowhere: macro/news/old trend alone must not keep shouting BUY or SELL (shown as "SIDEWAYS" on the page)
         score *= FLAT_DAMP
         flat = True
@@ -155,10 +164,13 @@ def compute(market, fred, news_items, flow):
     if flat:
         reasons.insert(0, {"text": "Market sideways hai (signal halka)", "bull": score > 0})
         reasons = reasons[:3]
+    if mom:
+        reasons.insert(0, {"text": "Gold 1 ghante se ek taraf chal raha hai (price action)", "bull": score > 0})
+        reasons = reasons[:3]
     if veto:
         reasons.insert(0, {"text": "Price macro ke khilaf chal raha hai (signal kamzor)", "bull": pa > 0})
         reasons = reasons[:3]
 
     return {"score": score, "decision": decision, "confidence": confidence,
             "prob_up": p_up * 100, "factors": factors, "news": scored, "reasons": reasons,
-            "price_action": pa, "veto": veto, "flat": flat}
+            "price_action": pa, "veto": veto, "flat": flat, "mom": mom}
