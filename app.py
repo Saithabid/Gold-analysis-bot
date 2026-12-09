@@ -21,7 +21,7 @@ import signal_engine
 import signal_state
 import tracker
 
-VERSION = "v8.3"
+VERSION = "v8.4"
 PKT = timezone(timedelta(hours=5))
 STATE = {"market": {}, "fred": {}, "news": [], "flow": None, "ai": None, "quotes": {}, "verif": None,
          "event": None, "alerts": [], "monitor": [], "pos": {"cot": None, "mfx": None}, "result": None, "updated": None, "seen": set(), "cal": [], "calstate": None}
@@ -73,6 +73,8 @@ def _publish():
                 conf, pup = signal_state.confidence_for(final, res["eff_score"], raw, raw_conf)
                 res.update(raw_decision=raw, decision=final, confidence=conf, prob_up=pup,
                            since=SIG.since, entry=SIG.entry)
+                if final == "NEUTRAL" and raw == "NEUTRAL" and not fresh:
+                    res["ai_note"] = "AI aaram par: signal WAIT (peela) hai. BUY/SELL banne par hi AI tajziya karega (quota bachane ke liye)"
             else:
                 res.update(since=None, entry=None)
             STATE["result"] = res
@@ -477,8 +479,15 @@ def job_engine():
     _publish()
     if ai.enabled() and STATE["news"]:
         gap = now - AI_BUSY["last"]
-        run = now >= NXT["ai"]                                              # normal 5-minute cycle
-        run = run or (bool(evs) and gap >= (30 if FAST["on"] else 60))      # shock / breaking headline
+        with LOCK:
+            cur = STATE["result"] or {}
+        active = cur.get("decision") in ("BUY", "SELL") or cur.get("raw_decision") in ("BUY", "SELL")   # a signal exists or is forming
+        stale = not ai_view or now - ai_view["ts"] > 300
+        run = False
+        if active:                                                          # AI only works while there is a BUY/SELL to judge
+            run = now >= NXT["ai"]                                          # normal 5-minute cycle
+            run = run or (stale and gap >= 60)                              # a signal just formed: get a fresh opinion
+            run = run or (bool(evs) and gap >= (30 if FAST["on"] else 90))  # shock / breaking headline
         run = run or (cs["mode"] == "LIVE" and gap >= 25)                   # every 25s while a release is live
         run = run or (cs["mode"] == "PRE" and cs["current"]["ts"] - now <= 90 and gap >= 60)  # baseline before it
         if run:
@@ -609,6 +618,11 @@ color:#e8ecf8;font-family:Inter,system-ui,-apple-system,"Segoe UI",Roboto,sans-s
 .nmeta{display:flex;flex-wrap:wrap;gap:6px;align-items:center;margin-bottom:5px;font-size:11px;color:var(--mut)}
 .ncat{font-weight:700;padding:2px 8px;border-radius:99px;border:1px solid}
 .nitem a{color:#e8ecf8;text-decoration:none;font-size:14px;line-height:1.35;font-weight:500}
+.more>summary{cursor:pointer;list-style:none;padding:13px 16px;border-radius:14px;background:var(--card);border:1px solid var(--bd);font-weight:700;font-size:13px;color:#e8ecf8;display:flex;justify-content:space-between;align-items:center}
+.more>summary::-webkit-details-marker{display:none}
+.more>summary::after{content:"▾";opacity:.7}.more[open]>summary::after{content:"▴"}
+.more[open]>summary{margin-bottom:12px}
+.morebody{display:grid;gap:12px;min-width:0}
 .btn{margin-top:10px;width:100%;padding:11px;border-radius:12px;border:1px solid var(--bd);background:rgba(255,255,255,.07);color:#e8ecf8;font-weight:700;font-size:13px;cursor:pointer}
 .btn.hide{display:none}
 .rec{display:flex;flex-wrap:wrap;gap:8px;margin-bottom:10px}
@@ -941,7 +955,7 @@ def planet_card(price=None):
     except Exception as e:
         return html.Div([html.H3("Planet indicator"), html.Div(f"Display error: {e}", className="small")], className="card")
     now = time.time()
-    blocks = []
+    blocks, extra = [], []
     for t in v["tfs"]:
         tf, L, s_ = t["tf"], t["last"], t["stats"]
         if not t["ready"]:
@@ -991,29 +1005,22 @@ def planet_card(price=None):
                                   className="plsums"),
                          html.Div(hist if hist else html.Div("Abhi koi nahi", className="pbs"), className="pllist"),
                          html.Div(f"Net {s_['net_r']:+.1f}R", className="pbs") if s_["resolved"] else None,
-                         html.Div("SL/TP profile test (24h, live)", className="plh", style={"marginTop": "12px"}),
-                         html.Div(shl, className="pllist"),
-                         html.Div(f"Dikhaya ja raha: {t['prof']} · format: jeet% · net R · trades", className="pbs")], className="pside2")
+                         ], className="pside2")
         blocks.append(html.Div([box, side], className="pblock"))
+        extra.append(html.Div([html.Div("SL/TP profile test (24h, live): jeet% · net R · trades", className="plh"), html.Div(shl, className="pllist"),
+                               html.Div(f"Dikhaya ja raha profile: {t['prof']}", className="pbs")]))
     bt = v.get("bt")
     if bt:
-        cur = planet.PINE["cooldown"]
-        lines = []
-        for cd in sorted({x["cd"] for x in bt["rows"]}, reverse=True):
-            xs = [x for x in bt["rows"] if x["cd"] == cd]
-            best = max(xs, key=lambda x: x["net_r"])
-            lines.append(html.Div([html.Span(f"cooldown {cd} bar{'  (abhi)' if cd == cur else ''}"),
-                                   html.B(f"{xs[0]['per_day']:.1f} signal/din · behtar profile {best['prof']}: "
-                                          f"{(best['win_pct'] or 0):.0f}% · {best['net_r']:+.1f}R ({best['n']} trades)")], className="plrow"))
-        blocks.append(html.Div([html.Div(f"Back-test: pichle ~{bt['days']:.0f} trading din ({bt['bars']} M15 candles)", className="plh"),
-                                html.Div(lines, className="pllist"),
-                                html.Div("Cooldown kam karne se signal zyada aate hain (Render mein PLANET_COOLDOWN daal kar badal sakte hain), "
-                                         "lekin sirf tab jab yahan net R behtar ho. Past ka nateeja future ki guarantee nahi.", className="pbs")],
-                               className="pside2", style={"marginBottom": "12px"}))
+        extra.append(html.Div([html.Div(f"Back-test: pichle ~{bt['days']:.0f} trading din ({bt['bars']} M15 candles), abhi cooldown {planet.PINE['cooldown']}", className="plh",
+                                        style={"marginTop": "10px"}), *bt_charts(bt),
+                               html.Div("Cooldown kam karne se signal zyada aate hain (Render mein PLANET_COOLDOWN), lekin sirf tab jab net R behtar ho. "
+                                        "Spread/commission is hisab mein shamil nahi. Past ka nateeja future ki guarantee nahi.", className="small")]))
     elif v.get("bt_running"):
-        blocks.append(html.Div("Back-test chal raha hai (purani candles aa rahi hain)...", className="small"))
+        extra.append(html.Div("Back-test chal raha hai (purani candles aa rahi hain)...", className="small"))
     elif v.get("bt_err"):
-        blocks.append(html.Div(f"Back-test: {v['bt_err']}", className="small"))
+        extra.append(html.Div(f"Back-test: {v['bt_err']}", className="small"))
+    if extra:
+        blocks.append(more("Test / back-test (see more)", extra))
     note = ("TradingView indicator ka hu-ba-hu port. Signal candle band hone ke baad aata hai (3 min tak der ho sakti hai). "
             "TP planet line se pehle ruk jata hai; TP1 hit ke baad SL entry par aa jata hai. Fehrist 24 ghante baad khud hat jati hai. "
             "Guarantee nahi, financial advice nahi.")
@@ -1073,26 +1080,79 @@ def monitor_card(mon):
                               "main signal ulta, gold ki chaal ulti). Yeh andaza hai, guarantee nahi.", className="small")], className="card")
 
 
-def pos_card(pos):
-    """Big speculators (CFTC COT, weekly) and retail crowd (Myfxbook). Information only: NOT part of the signal score."""
+_FIG_BASE = dict(template="plotly_dark", paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="rgba(0,0,0,0)", font=dict(color="#94a3b8", size=11),
+                 showlegend=False)
+_GRAPH_CFG = {"displayModeBar": False, "responsive": True}
+
+
+def more(title, children, cls="more"):
+    """Collapsed block (pure HTML <details>): See more / See less, no server round-trip."""
+    return html.Details([html.Summary(title), html.Div(children, className="morebody")], className=cls)
+
+
+def pos_card(pos, fl=None):
+    """ONE graph for who is long / short: big funds (CFTC COT, weekly), retail crowd (Myfxbook) and the order-flow proxy
+    (Kraken PAXG). Plus a small history of the funds' net position. Information only, NOT part of the signal score."""
     pos = pos or {}
     cot, mfx = pos.get("cot"), pos.get("mfx")
-    if not cot and not mfx:
-        return None
-    kids = []
+    rows = []                                  # (label, long %)
     if cot:
-        d = cot.get("d_net")
-        kids.append(html.Div([html.Span("CFTC COT (bade funds)", className="pill flat"),
-                              html.Span(f" report {cot['date']}")], className="nmeta"))
-        kids.append(html.Div(f"Net long {cot['net']:,} contracts" + (f" ({d:+,} is hafte)" if d is not None else "") +
-                             f" · long {cot['long_pct']:.0f}% / short {100 - cot['long_pct']:.0f}%",
-                             style={"fontSize": "14px", "fontWeight": "600", "margin": "4px 0"}))
+        rows.append((f"Bade funds · COT ({cot['date'][5:]})", cot["long_pct"]))
     if mfx:
-        kids.append(html.Div([html.Span("Myfxbook (retail traders)", className="pill flat")], className="nmeta", style={"marginTop": "10px"}))
-        kids.append(html.Div(f"Long {mfx['long_pct']:.0f}% / Short {mfx['short_pct']:.0f}%",
-                             style={"fontSize": "14px", "fontWeight": "600", "margin": "4px 0"}))
-    kids.append(html.Div("Sirf maloomat: COT har hafte aata hai, retail crowd aksar ulta chalti hai. Signal ke score mein shamil nahi.", className="small"))
-    return html.Div([html.H3("Positioning"), *kids], className="card")
+        rows.append(("Retail · Myfxbook", mfx["long_pct"]))
+    if fl:
+        rows.append(("Order flow · PAXG", fl["buy_ratio"] * 100))
+    if not rows:
+        return None
+    labels = [r[0] for r in rows][::-1]
+    lg = [r[1] for r in rows][::-1]
+    fig = go.Figure()
+    fig.add_bar(y=labels, x=lg, orientation="h", marker_color="#22c55e", text=[f"Long/Buy {v:.0f}%" for v in lg], textposition="inside",
+                insidetextanchor="start", hoverinfo="skip")
+    fig.add_bar(y=labels, x=[100 - v for v in lg], orientation="h", marker_color="#ef4444", text=[f"Short/Sell {100 - v:.0f}%" for v in lg],
+                textposition="inside", insidetextanchor="end", hoverinfo="skip")
+    fig.update_layout(**_FIG_BASE, barmode="stack", margin=dict(l=4, r=4, t=4, b=4), height=46 * len(rows) + 26,
+                      xaxis=dict(range=[0, 100], visible=False), yaxis=dict(automargin=True, tickfont=dict(size=11, color="#cbd5e1")))
+    kids = [html.H3("Kaun long / kaun short"), dcc.Graph(figure=fig, config=_GRAPH_CFG, style={"height": f"{46 * len(rows) + 26}px"})]
+    hist = (cot or {}).get("hist") or []
+    if len(hist) >= 3:
+        f2 = go.Figure(go.Bar(x=[h[0][5:] for h in hist], y=[h[1] for h in hist],
+                              marker_color=["#22c55e" if h[1] >= 0 else "#ef4444" for h in hist], hovertemplate="%{x}: %{y:,}<extra></extra>"))
+        f2.update_layout(**_FIG_BASE, margin=dict(l=44, r=4, t=4, b=24), height=110,
+                         yaxis=dict(gridcolor="rgba(255,255,255,.06)", tickformat=".2s"), xaxis=dict(type="category", tickfont=dict(size=9)))
+        d = cot.get("d_net")
+        kids += [html.Div(f"Bade funds ka net long, pichle {len(hist)} hafte" + (f" (is hafte {d:+,})" if d is not None else ""), className="plh",
+                          style={"marginTop": "10px"}),
+                 dcc.Graph(figure=f2, config=_GRAPH_CFG, style={"height": "110px"})]
+    kids.append(html.Div("Sirf maloomat, signal ke score mein shamil nahi. COT har hafte aata hai (Friday). Retail crowd aksar ulta chalti hai. "
+                         "Order flow asal XAUUSD OTC nahi, Kraken ke gold-token PAXG ka hai (signal mein weight 6%).", className="small"))
+    return html.Div(kids, className="card")
+
+
+def bt_charts(bt):
+    """Back-test as graphs: net R and win % per cooldown for each TP/SL profile."""
+    cds = sorted({x["cd"] for x in bt["rows"]}, reverse=True)
+    names = list(planet.PROFILES)
+    colors = {"tight": "#f59e0b", "wide": "#6366f1", "far": "#14b8a6"}
+
+    def fig_for(key, title, fmt, line=None):
+        f = go.Figure()
+        for n in names:
+            vals = []
+            for cd in cds:
+                x = next(r for r in bt["rows"] if r["cd"] == cd and r["prof"] == n)
+                vals.append(x[key] if x[key] is not None else 0)
+            f.add_bar(name=n, x=[f"cooldown {c}" for c in cds], y=vals, marker_color=colors[n], text=[fmt.format(v) for v in vals],
+                      textposition="outside", cliponaxis=False)
+        if line is not None:
+            f.add_hline(y=line, line_dash="dot", line_color="#94a3b8")
+        f.update_layout(**dict(_FIG_BASE, showlegend=True), barmode="group", height=190, margin=dict(l=36, r=4, t=22, b=28), title=dict(text=title, font=dict(size=12)),
+                        legend=dict(orientation="h", y=-0.2, font=dict(size=10)), yaxis=dict(gridcolor="rgba(255,255,255,.06)"))
+        return f
+    per_day = ", ".join(f"cooldown {c}: {next(r for r in bt['rows'] if r['cd'] == c)['per_day']:.1f} signal/din" for c in cds)
+    return [dcc.Graph(figure=fig_for("net_r", "Net R (zyada = behtar, 0 se neeche = nuqsan)", "{:+.0f}", 0), config=_GRAPH_CFG, style={"height": "190px"}),
+            dcc.Graph(figure=fig_for("win_pct", "Jeet % (50% = barabar)", "{:.0f}%", 50), config=_GRAPH_CFG, style={"height": "190px"}),
+            html.Div(per_day, className="small")]
 
 
 # --------------------------------------------------------------------- build
@@ -1135,17 +1195,7 @@ def build(expanded=False):
                       html.Div(html.I(style={"left": f"{pos}%"}), className="meter"),
                       html.Div([html.Span("STRONG SELL"), html.Span("NEUTRAL"), html.Span("STRONG BUY")], className="mlab")],
                      className="card")
-    if fl:
-        b = fl["buy_ratio"] * 100
-        flow = html.Div([
-            html.H3("Order flow (PROXY)"),
-            html.Div([html.Div(f"BUY {b:.0f}%", className="b", style={"width": f"{max(b, 12)}%"}),
-                      html.Div(f"SELL {100 - b:.0f}%", className="s", style={"width": f"{max(100 - b, 12)}%"})], className="split"),
-            html.Div(f"Source: {fl['source']}. Yeh gold-backed token ka flow hai, asli XAUUSD OTC flow free nahi milta. "
-                     "Signal mein iska weight sirf 6% hai.", className="small"),
-        ], className="card")
-    else:
-        flow = html.Div([html.H3("Order flow (PROXY)"), html.Div("Abhi available nahi.", className="small")], className="card")
+    flow = pos_card(st["pos"], fl) or html.Div([html.H3("Kaun long / kaun short"), html.Div("Abhi data available nahi.", className="small")], className="card")
 
     tiles = []
     if g:
@@ -1195,15 +1245,14 @@ def build(expanded=False):
         ], className="frow"))
     factors = html.Div([html.H3("Why this signal"), *rows], className="card")
 
-    left = [c for c in (hero(res, g, verif, ev, cs), alert_card(st["alerts"]), monitor_card(st["monitor"]), pos_card(st["pos"]), meter, flow) if c is not None]
-    right = [c for c in (chart, planet_card(g["last"] if g else None), cal_card(cs), report_card(), factors, record_card()) if c is not None]
+    left = [c for c in (hero(res, g, verif, ev, cs), alert_card(st["alerts"]), monitor_card(st["monitor"]), meter, flow) if c is not None]
+    lower = [c for c in (cal_card(cs), report_card(), factors, record_card()) if c is not None]
+    right = [c for c in (chart, planet_card(g["last"] if g else None), more("Calendar / report / factors / record (see more)", lower) if lower else None) if c is not None]
     root = [top, html.Div([html.Div(left, className="col"), html.Div(right, className="col")], className="cols"),
-            html.H3("Market data (original sources)", style={"margin": "18px 4px 10px", "fontSize": "12px", "letterSpacing": "1.4px",
-                                                           "color": "#94a3b8", "textTransform": "uppercase"}),
-            html.Div(tiles, className="tiles")]
+            html.Div(more("Market data: original sources (see more)", html.Div(tiles, className="tiles")), style={"marginTop": "14px"})]
     news, extra = news_items(res, expanded, st["news"])
     label = "See less" if expanded else f"See more ({extra})"
-    return root, news or html.Div("Abhi koi news nahi (48h).", className="small"), label, "btn" if extra else "btn hide", [health_strip(), foot]
+    return root, news or html.Div("Abhi koi news nahi (48h).", className="small"), label, "btn" if extra else "btn hide", [more("System health (see more)", health_strip()), foot]
 
 
 def _bt_status():
