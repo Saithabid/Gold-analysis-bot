@@ -717,7 +717,7 @@ def fetch_news():
 
 
 # ------------------------------------------------- positioning: CFTC COT + Myfxbook retail sentiment
-_POS = {"cot": None, "cot_t": 0.0, "mfx": None, "mfx_t": 0.0, "sess": None}
+_POS = {"cot": None, "cot_t": 0.0, "mfx": None, "mfx_t": 0.0, "mfx_block": 0.0, "sess": None}
 
 
 def fetch_cot():
@@ -760,7 +760,9 @@ def fetch_myfxbook():
         _health("mfx", None, "off (MYFXBOOK_EMAIL / MYFXBOOK_PASSWORD Render mein daalein)")
         return None
     now = time.time()
-    if _POS["mfx"] and now - _POS["mfx_t"] < 300:
+    if now < _POS["mfx_block"]:                  # API limit hit: stay quiet, keep last value
+        return _POS["mfx"]
+    if _POS["mfx"] and now - _POS["mfx_t"] < 3600:   # Myfxbook API has a small daily quota: 1 call/hour
         return _POS["mfx"]
     try:
         for attempt in (0, 1):
@@ -788,7 +790,11 @@ def fetch_myfxbook():
             raise RuntimeError("XAUUSD not in answer")
     except Exception as e:
         _err("myfxbook", e)
-        _health("mfx", False, "Myfxbook error (/status dekhein)")
+        if "limit" in str(e).lower():
+            _POS["mfx_block"] = now + 3 * 3600
+            _health("mfx", False, "Myfxbook daily limit - 3 ghante baad dobara (purani value dikh rahi hai)")
+        else:
+            _health("mfx", False, "Myfxbook error (/status dekhein)")
         return _POS["mfx"]
 
 
@@ -818,6 +824,8 @@ def _flow_kraken():
 def _flow_binance():
     t = bounded_get("https://api.binance.com/api/v3/aggTrades",
                     params={"symbol": "PAXGUSDT", "limit": 1000}, total=12).json()
+    if not isinstance(t, list):
+        raise RuntimeError("Binance: " + str(t)[:80])          # e.g. blocked region answer (a dict, not trades)
     buy = sum(float(x["q"]) for x in t if not x["m"])
     sell = sum(float(x["q"]) for x in t if x["m"])
     if buy + sell <= 0:
@@ -844,6 +852,6 @@ def fetch_orderflow():
                 _health("flow", True, res["source"] + " (proxy)")
                 return res
         except Exception as e:
-            _err("flow", e)
+            _err("flow_" + fn.__name__.replace("_flow_", ""), e)
     _health("flow", False, "all sources unreachable")
     return None
