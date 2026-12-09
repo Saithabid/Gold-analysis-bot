@@ -59,7 +59,7 @@ CATS = [  # used to sort Finnhub headlines into our categories (and drop irrelev
 NEWS_MAX_AGE = 48 * 3600
 
 HEALTH = {k: {"ok": None, "detail": "waiting"} for k in
-          ("gold", "market", "td", "sq", "fred", "news", "flow", "ai", "cal", "planet")}
+          ("gold", "market", "td", "sq", "fred", "news", "flow", "ai", "cal", "planet", "cot", "mfx")}
 HEALTH["ai"] = {"ok": None, "detail": "key mil gayi, pehle jawab ka intezar" if os.environ.get("GEMINI_API_KEY", "").strip()
                 else "not connected (GEMINI_API_KEY nahi hai)"}
 LAST_ERR = {}
@@ -111,8 +111,55 @@ def _health(name, ok, detail):
     HEALTH[name] = {"ok": ok, "detail": detail}
 
 
+_SECRET_ENV = ("GEMINI_API_KEY", "TWELVEDATA_API_KEY", "FINNHUB_API_KEY", "TELEGRAM_BOT_TOKEN", "TELEGRAM_CHAT_ID",
+               "MYFXBOOK_EMAIL", "MYFXBOOK_PASSWORD")
+
+
+def redact(text):
+    """Removes keys/tokens/passwords from any text before it is stored, shown on /status or sent anywhere."""
+    t = str(text)
+    t = re.sub(r"(?i)((?:api[_-]?)?key|token|apikey|password|session|email)=[^&\s'\")]+", r"\1=***", t)
+    t = re.sub(r"bot\d{5,}:[A-Za-z0-9_-]{20,}", "bot***", t)
+    for n in _SECRET_ENV:
+        v = os.environ.get(n, "").strip()
+        if len(v) >= 6:
+            t = t.replace(v, "***")
+    return t
+
+
 def _err(name, e):
-    LAST_ERR[name] = repr(e)[:200]
+    LAST_ERR[name] = redact(repr(e))[:220]
+
+
+_BRK = {}   # host group -> {"until": ts, "n": consecutive failures}   (circuit breaker for optional feeds)
+_BRK_LOCK = threading.Lock()
+
+
+def guarded_get(group, url, **kw):
+    """bounded_get with a circuit breaker per feed group. A feed that times out / is blocked (FRED, Forex Factory, Finnhub ...)
+    is skipped for 30s, 60s, 2min ... up to 15min instead of making every cycle wait for its timeout again."""
+    now = time.time()
+    with _BRK_LOCK:
+        b = _BRK.setdefault(group, {"until": 0.0, "n": 0})
+        if now < b["until"]:
+            raise RuntimeError(f"{group} paused {int(b['until'] - now)}s (blocked / too many errors)")
+
+    def bad():
+        with _BRK_LOCK:
+            b["n"] += 1
+            b["until"] = time.time() + min(900, 30 * 2 ** (b["n"] - 1))
+
+    try:
+        r = bounded_get(url, **kw)
+    except Exception:
+        bad()
+        raise
+    if r.status_code in (403, 429) or r.status_code >= 500:
+        bad()
+    else:
+        with _BRK_LOCK:
+            b["n"], b["until"] = 0, 0.0
+    return r
 
 
 # ------------------------------------------------------------ Yahoo prices
@@ -167,7 +214,7 @@ def _kraken_gold():
 
 
 def _fred_series(sid):
-    r = bounded_get(f"https://fred.stlouisfed.org/graph/fredgraph.csv?id={sid}", total=30, read=20)
+    r = guarded_get("fred", f"https://fred.stlouisfed.org/graph/fredgraph.csv?id={sid}", total=20, read=12)
     r.raise_for_status()
     rows = [(d, float(v)) for d, v in list(csv.reader(io.StringIO(r.text)))[1:] if v not in (".", "")][-80:]
     return pd.Series([v for _, v in rows], index=pd.to_datetime([d for d, _ in rows], utc=True), dtype="float64")
@@ -334,6 +381,43 @@ def fetch_twelvedata():
         return None
 
 
+def td_backfill(pages=12, pause=8.0):
+    """Walks backwards through Twelve Data's 1-minute history (5000 candles = 1 credit per page, free plan allows 8 calls/min)
+    and returns live history + older candles as one DataFrame (used only by the planet back-test, never mixed into live data)."""
+    k = key("TWELVEDATA_API_KEY")
+    hist = _TDH["df"]
+    if not k or hist is None or len(hist) == 0:
+        return None
+    frames, cur = [hist], hist.index[0]
+    for i in range(pages):
+        if _TDQ["n"] >= 650 or time.time() < _TDQ["block"]:
+            break
+        end = (cur - pd.Timedelta(minutes=1)).strftime("%Y-%m-%d %H:%M:%S")
+        _TDQ["n"] += 1
+        r = bounded_get("https://api.twelvedata.com/time_series",
+                        params={"symbol": "XAU/USD", "interval": "1min", "outputsize": 5000, "end_date": end,
+                                "timezone": "UTC", "apikey": k}, total=30, read=20).json()
+        vals = r.get("values")
+        if not vals:
+            low = str(r.get("message") or "").lower()
+            if "run out of api credits" in low:
+                _TDQ["block"] = _td_block_until_midnight()
+            raise RuntimeError(str(r.get("message") or r)[:140])
+        vals = list(reversed(vals))
+        df = pd.DataFrame({c: [float(v[c]) for v in vals] for c in ("open", "high", "low", "close")},
+                          index=pd.to_datetime([v["datetime"] for v in vals], utc=True), dtype="float64")
+        if df.index[0] >= cur:
+            break
+        frames.append(df)
+        cur = df.index[0]
+        if len(vals) < 4000:        # reached the start of the available history
+            break
+        if i < pages - 1:
+            time.sleep(pause)
+    out = pd.concat(frames)
+    return out[~out.index.duplicated(keep="last")].sort_index()
+
+
 quote_twelvedata = fetch_twelvedata
 
 
@@ -448,7 +532,7 @@ def fetch_calendar():
         got = False
         for host in CAL_HOSTS:
             try:
-                r = bounded_get(f"{host}/{fname}", total=12)
+                r = guarded_get("calendar", f"{host}/{fname}", total=12)
                 if r.status_code == 404:      # next week's file is published later
                     got = True
                     break
@@ -529,7 +613,7 @@ SPOT_SOURCES = ("TwelveData", "Swissquote", "Yahoo")   # Yahoo only when it is r
 
 # ------------------------------------------------------------------- FRED
 def _fred(series_id):
-    r = bounded_get(f"https://fred.stlouisfed.org/graph/fredgraph.csv?id={series_id}", total=30, read=20)
+    r = guarded_get("fred", f"https://fred.stlouisfed.org/graph/fredgraph.csv?id={series_id}", total=20, read=12)
     r.raise_for_status()
     rows = list(csv.reader(io.StringIO(r.text)))[1:]
     return [float(v) for _, v in rows if v not in (".", "")]
@@ -564,7 +648,7 @@ def _news_google(item, per_query=15):
     try:
         url = "https://news.google.com/rss/search?" + urlencode(
             {"q": q + " when:2d", "hl": "en-US", "gl": "US", "ceid": "US:en"})
-        r = bounded_get(url, total=15)
+        r = guarded_get("gnews", url, total=15)
         r.raise_for_status()
         rows = []
         for it in ET.fromstring(r.content).iter("item"):
@@ -594,7 +678,9 @@ def _news_finnhub():
     rows = []
     for cat in ("general", "forex"):
         try:
-            r = bounded_get("https://finnhub.io/api/v1/news", params={"category": cat, "token": k}, total=12).json()
+            r = guarded_get("finnhub", "https://finnhub.io/api/v1/news", params={"category": cat, "token": k}, total=12).json()
+            if not isinstance(r, list):
+                raise RuntimeError(str(r)[:80])
             for x in r[:60]:
                 c = classify(x.get("headline", ""))
                 if c:
@@ -628,6 +714,81 @@ def fetch_news():
     items = items[:150]
     _health("news", len(items) > 0, f"{len(items)} headlines (48h)" + (f", {fails} feed fail" if fails else ""))
     return items
+
+
+# ------------------------------------------------- positioning: CFTC COT + Myfxbook retail sentiment
+_POS = {"cot": None, "cot_t": 0.0, "mfx": None, "mfx_t": 0.0, "sess": None}
+
+
+def fetch_cot():
+    """CFTC Commitments of Traders, gold (COMEX 088691), disaggregated futures-only, 'managed money' = speculators.
+    Published weekly (Friday, data as of Tuesday), so it is cached for 6 hours. Public, no key."""
+    now = time.time()
+    if _POS["cot"] and now - _POS["cot_t"] < 6 * 3600:
+        return _POS["cot"]
+    try:
+        r = guarded_get("cftc", "https://publicreporting.cftc.gov/resource/72hh-3qpy.json",
+                        params={"cftc_contract_market_code": "088691", "$order": "report_date_as_yyyy_mm_dd DESC", "$limit": "3"},
+                        total=20, read=15)
+        r.raise_for_status()
+        rows = r.json()
+        if not rows:
+            raise ValueError("empty answer")
+
+        def net(x):
+            return int(float(x["m_money_positions_long_all"])) - int(float(x["m_money_positions_short_all"]))
+        a = rows[0]
+        lo, sh = int(float(a["m_money_positions_long_all"])), int(float(a["m_money_positions_short_all"]))
+        out = {"date": str(a["report_date_as_yyyy_mm_dd"])[:10], "long": lo, "short": sh, "net": lo - sh,
+               "d_net": (net(a) - net(rows[1])) if len(rows) > 1 else None, "long_pct": lo / (lo + sh) * 100 if lo + sh else 50.0}
+        _POS["cot"], _POS["cot_t"] = out, now
+        _health("cot", True, f"COT {out['date']} net {out['net']:,}")
+        return out
+    except Exception as e:
+        _err("cot", e)
+        _health("cot", False, "COT nahi mila (CFTC site / network)")
+        _POS["cot_t"] = now - 6 * 3600 + 600        # retry in 10 min
+        return _POS["cot"]
+
+
+def fetch_myfxbook():
+    """Myfxbook community outlook (retail traders' long/short %). Needs YOUR free Myfxbook account: set MYFXBOOK_EMAIL and
+    MYFXBOOK_PASSWORD on Render. Without them this feed stays off."""
+    em, pw = key("MYFXBOOK_EMAIL"), key("MYFXBOOK_PASSWORD")
+    if not em or not pw:
+        _health("mfx", None, "off (MYFXBOOK_EMAIL / MYFXBOOK_PASSWORD Render mein daalein)")
+        return None
+    now = time.time()
+    if _POS["mfx"] and now - _POS["mfx_t"] < 300:
+        return _POS["mfx"]
+    try:
+        for attempt in (0, 1):
+            if not _POS["sess"]:
+                r = guarded_get("myfxbook", "https://www.myfxbook.com/api/login.json", params={"email": em, "password": pw}, total=15)
+                j = r.json()
+                if j.get("error"):
+                    raise RuntimeError("login: " + str(j.get("message"))[:60])
+                _POS["sess"] = j["session"]
+            r = guarded_get("myfxbook", "https://www.myfxbook.com/api/get-community-outlook.json",
+                            params={"session": _POS["sess"]}, total=15)
+            j = r.json()
+            if j.get("error"):
+                _POS["sess"] = None              # session expired: log in again once
+                if attempt == 0:
+                    continue
+                raise RuntimeError(str(j.get("message"))[:60])
+            for x in j.get("symbols", []):
+                if str(x.get("name", "")).upper().replace("/", "") in ("XAUUSD", "GOLD"):
+                    out = {"long_pct": float(x["longPercentage"]), "short_pct": float(x["shortPercentage"]),
+                           "long_vol": float(x.get("longVolume") or 0), "short_vol": float(x.get("shortVolume") or 0)}
+                    _POS["mfx"], _POS["mfx_t"] = out, now
+                    _health("mfx", True, f"retail long {out['long_pct']:.0f}% / short {out['short_pct']:.0f}%")
+                    return out
+            raise RuntimeError("XAUUSD not in answer")
+    except Exception as e:
+        _err("myfxbook", e)
+        _health("mfx", False, "Myfxbook error (/status dekhein)")
+        return _POS["mfx"]
 
 
 # --------------------------------------------------------------- order flow
