@@ -59,9 +59,10 @@ CATS = [  # used to sort Finnhub headlines into our categories (and drop irrelev
 NEWS_MAX_AGE = 48 * 3600
 
 HEALTH = {k: {"ok": None, "detail": "waiting"} for k in
-          ("gold", "market", "td", "sq", "fred", "news", "flow", "ai", "cal", "planet", "cot", "mfx")}
-HEALTH["ai"] = {"ok": None, "detail": "key mil gayi, pehle jawab ka intezar" if os.environ.get("GEMINI_API_KEY", "").strip()
-                else "not connected (GEMINI_API_KEY nahi hai)"}
+          ("gold", "market", "td", "sq", "fred", "news", "flow", "ai", "ds", "cal", "planet", "cot", "mfx")}
+HEALTH["ai"] = {"ok": None, "detail": "key mil gayi, pehle jawab ka intezar"
+                if (os.environ.get("GEMINI_API_KEY", "").strip() or os.environ.get("DEEPSEEK_API_KEY", "").strip())
+                else "not connected (GEMINI_API_KEY / DEEPSEEK_API_KEY nahi hai)"}
 LAST_ERR = {}
 _YB = {"until": 0.0, "bad": {}}   # circuit breaker: Yahoo blocked (429/403/timeout) or symbol missing (404)
 
@@ -112,7 +113,7 @@ def _health(name, ok, detail):
 
 
 _SECRET_ENV = ("GEMINI_API_KEY", "TWELVEDATA_API_KEY", "FINNHUB_API_KEY", "TELEGRAM_BOT_TOKEN", "TELEGRAM_CHAT_ID",
-               "MYFXBOOK_EMAIL", "MYFXBOOK_PASSWORD")
+               "MYFXBOOK_EMAIL", "MYFXBOOK_PASSWORD", "DEEPSEEK_API_KEY")
 
 
 def redact(text):
