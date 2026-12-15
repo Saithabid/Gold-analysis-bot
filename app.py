@@ -24,7 +24,7 @@ import signal_engine
 import signal_state
 import tracker
 
-VERSION = "v8.6"
+VERSION = "v8.7"
 PKT = timezone(timedelta(hours=5))
 STATE = {"market": {}, "fred": {}, "news": [], "flow": None, "ai": None, "quotes": {}, "verif": None,
          "event": None, "alerts": [], "monitor": [], "pos": {"cot": None, "mfx": None}, "result": None, "updated": None, "seen": set(), "cal": [], "calstate": None}
@@ -740,7 +740,7 @@ app.layout = html.Div([
 CAT_COLORS = {"India/Nifty": "#f472b6", "Gold": "#f5b301", "Fed/Macro": "#38bdf8", "Iran/Gulf": "#fb923c",
               "Russia/Ukraine": "#a78bfa", "USA Politics": "#2dd4bf"}
 HEALTH_LABELS = [("gold", "Gold feed"), ("td", "TwelveData"), ("sq", "Swissquote"), ("market", "Market data"),
-                 ("news", "News"), ("fred", "Fed"), ("cal", "Calendar"), ("flow", "Order flow"), ("ai", "AI analysts"), ("ds", "DeepSeek"),
+                 ("news", "News"), ("fred", "Fed"), ("cal", "Calendar"), ("flow", "Order flow"), ("ai", "AI analysts"), ("ds", "DeepSeek"), ("gq", "Groq"),
                  ("planet", "Planet indicator"), ("cot", "CFTC COT"), ("mfx", "Myfxbook")]
 
 
@@ -1353,7 +1353,7 @@ def status():
                    alerts=[a["text"][:100] for a in st["alerts"][-5:]], ai_calls_24h=ai.calls_24h(), news_count=len(st["news"]),
                    calendar={"mode": cs["mode"], "next": [{"title": e["title"], "in_min": round((e["ts"] - now) / 60)}
                                                          for e in cs["next"][:4]]} if cs else None,
-                   keys_set={"gemini": bool(data.key("GEMINI_API_KEY")), "deepseek": bool(data.key("DEEPSEEK_API_KEY")), "twelvedata": bool(data.key("TWELVEDATA_API_KEY")),
+                   keys_set={"gemini": bool(data.key("GEMINI_API_KEY")), "deepseek": bool(data.key("DEEPSEEK_API_KEY")), "groq": bool(data.key("GROQ_API_KEY")), "twelvedata": bool(data.key("TWELVEDATA_API_KEY")),
                              "finnhub": bool(data.key("FINNHUB_API_KEY"))},
                    pid=os.getpid(), workers=workers, health=data.HEALTH, last_errors=data.LAST_ERR, uptime_s=int(now - START),
                    threads=sorted(t.name for t in threading.enumerate() if t.daemon))
