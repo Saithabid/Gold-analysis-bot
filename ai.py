@@ -35,7 +35,7 @@ SYSTEM = ("You simulate a panel of three INDEPENDENT gold (XAUUSD) analysts who 
 
 
 def enabled():
-    return bool(data.key("GEMINI_API_KEY") or data.key("DEEPSEEK_API_KEY"))
+    return bool(data.key("GEMINI_API_KEY") or data.key("DEEPSEEK_API_KEY") or data.key("GROQ_API_KEY"))
 
 
 def calls_24h():
@@ -195,9 +195,9 @@ def _panel_call(prompt, apikey):
 
 def ask(market, fred, news, flow, event=None, verif=None, cal=None, reaction=None):
     """Runs the analyst panels (Gemini and/or DeepSeek, in parallel). Returns aggregate dict or None."""
-    gkey, dkey = data.key("GEMINI_API_KEY"), data.key("DEEPSEEK_API_KEY")
-    if not gkey and not dkey:
-        data._health("ai", None, "not connected (GEMINI_API_KEY / DEEPSEEK_API_KEY nahi)")
+    gkey, dkey, qkey = data.key("GEMINI_API_KEY"), data.key("DEEPSEEK_API_KEY"), data.key("GROQ_API_KEY")
+    if not gkey and not dkey and not qkey:
+        data._health("ai", None, "not connected (GEMINI_API_KEY / GROQ_API_KEY / DEEPSEEK_API_KEY nahi)")
         return None
     data._health("ai", None, "analysts soch rahe hain...")
     prompt = build_prompt(market, fred, news, flow, event, verif, cal, reaction)
@@ -227,7 +227,19 @@ def ask(market, fred, news, flow, event=None, verif=None, cal=None, reaction=Non
             except Exception as e:
                 res["d_err"] = str(e)[:120]
 
-    th = [threading.Thread(target=run_g, daemon=True), threading.Thread(target=run_d, daemon=True)]
+    def run_q():
+        if not qkey:
+            return
+        if gq_calls_24h() >= GQ_DAILY_CAP:
+            res["q_err"] = f"daily budget {GQ_DAILY_CAP} reached"
+        else:
+            try:
+                res["q"] = _gq_call(prompt, qkey)
+            except Exception as e:
+                res["q_err"] = str(e)[:120]
+
+    th = [threading.Thread(target=run_g, daemon=True), threading.Thread(target=run_d, daemon=True),
+          threading.Thread(target=run_q, daemon=True)]
     for t in th:
         t.start()
     for t in th:
@@ -238,9 +250,15 @@ def ask(market, fred, news, flow, event=None, verif=None, cal=None, reaction=Non
                      else f"DeepSeek: {res.get('d_err', 'jawab nahi aaya')}")
     else:
         data._health("ds", None, "off (DEEPSEEK_API_KEY Render mein daalein)")
-    ok = (res.get("g") or []) + (res.get("d") or [])
+    if qkey:
+        data._health("gq", True if res.get("q") else False if res.get("q_err") else None,
+                     f"{len(res['q'])}/3 · {res['q'][0]['model']} · {gq_calls_24h()} calls/24h" if res.get("q")
+                     else f"Groq: {res.get('q_err', 'jawab nahi aaya')}")
+    else:
+        data._health("gq", None, "off (GROQ_API_KEY Render mein daalein)")
+    ok = (res.get("g") or []) + (res.get("d") or []) + (res.get("q") or [])
     if not ok:
-        data._health("ai", False, " | ".join(x for x in (res.get("g_err"), res.get("d_err")) if x)[:150] or "koi jawab nahi")
+        data._health("ai", False, " | ".join(x for x in (res.get("g_err"), res.get("d_err"), res.get("q_err")) if x)[:150] or "koi jawab nahi")
         return None
     n = len(ok)
     need = max(2, -(-2 * n // 3)) if n > 1 else 1          # two thirds of all analysts must agree (3 -> 2, 4 -> 3, 6 -> 4)
@@ -257,10 +275,10 @@ def ask(market, fred, news, flow, event=None, verif=None, cal=None, reaction=Non
     else:
         conf, reason = 55, next((r["reason"] for r in ok if r["decision"] == "NEUTRAL"), "")
     out = {"decision": dec, "confidence": max(50, min(CONF_CAP, conf)), "reason": reason,
-           "model": ok[0]["model"], "n_ok": n, "n_all": 3 * ((1 if gkey else 0) + (1 if dkey else 0)), "ts": time.time(),
+           "model": ok[0]["model"], "n_ok": n, "n_all": 3 * sum(1 for k in (gkey, dkey, qkey) if k), "ts": time.time(),
            "votes": [{k: r[k] for k in ("role", "decision", "confidence", "reason")} for r in ok]}
-    parts = ([f"Gemini {len(res['g'])}/3"] if res.get("g") else []) + ([f"DeepSeek {len(res['d'])}/3"] if res.get("d") else [])
-    data._health("ai", True, f"{' + '.join(parts)} → {dec} · {calls_24h()}+{ds_calls_24h()} calls/24h")
+    parts = ([f"Gemini {len(res['g'])}/3"] if res.get("g") else []) + ([f"DeepSeek {len(res['d'])}/3"] if res.get("d") else []) + ([f"Groq {len(res['q'])}/3"] if res.get("q") else [])
+    data._health("ai", True, f"{' + '.join(parts)} → {dec} · {calls_24h()}+{ds_calls_24h()}+{gq_calls_24h()} calls/24h")
     return out
 
 
@@ -357,6 +375,92 @@ def _ds_call(prompt, key):
     raise RuntimeError(last)
 
 
+# ----------------------------------------------------------------- Groq (third panel, free tier, OpenAI-compatible)
+GQ_URL = "https://api.groq.com/openai/v1"
+GQ_DAILY_CAP = int(os.environ.get("GROQ_DAILY_CAP") or 250)
+GQ_STATIC = ["openai/gpt-oss-120b", "openai/gpt-oss-20b", "qwen/qwen3.8-27b"]      # env GROQ_MODEL goes first
+_GQ_BAD = re.compile(r"whisper|orpheus|guard|safeguard|tts|speech|embed|compound|distil", re.I)
+_GQ_CALLS = deque()
+_GQ_COOL = {}
+_GQ_MODELS = {"list": None, "t": 0.0}
+
+
+def gq_calls_24h():
+    now = time.time()
+    while _GQ_CALLS and now - _GQ_CALLS[0] > 86400:
+        _GQ_CALLS.popleft()
+    return len(_GQ_CALLS)
+
+
+def _gq_chain(key):
+    now = time.time()
+    if _GQ_MODELS["list"] is None or now - _GQ_MODELS["t"] > 6 * 3600:
+        names = []
+        try:
+            r = requests.get(GQ_URL + "/models", headers={"Authorization": "Bearer " + key}, timeout=10)
+            if r.status_code == 200:
+                names = [m.get("id", "") for m in r.json().get("data", []) if m.get("id") and not _GQ_BAD.search(m["id"])
+                         and m.get("active", True)]
+                names.sort(key=lambda n: (0 if "gpt-oss" in n else 1 if "qwen" in n else 2, n))
+            else:
+                raise RuntimeError(f"HTTP {r.status_code}")
+        except Exception as e:
+            data._err("gq_models", e)
+        _GQ_MODELS["list"], _GQ_MODELS["t"] = names, (now if names else now - 6 * 3600 + 180)
+    chain, seen = [], set()
+    for n in [os.environ.get("GROQ_MODEL", "").strip()] + GQ_STATIC + (_GQ_MODELS["list"] or [])[:3]:
+        if n and n not in seen:
+            seen.add(n)
+            chain.append(n)
+    return [n for n in chain if _GQ_COOL.get(n, 0) <= now]
+
+
+def _gq_call(prompt, key):
+    """Groq panel. Each model has its own small daily quota, so a 429 just moves on to the next model."""
+    last = "no model available"
+    deadline = time.time() + 40
+    chain = _gq_chain(key)
+    if not chain:
+        last = "sab models cooldown par (limit), thodi der baad"
+    for model in chain:
+        if time.time() > deadline:
+            break
+        try:
+            body = {"model": model, "temperature": 0.2, "max_tokens": 1500, "stream": False,
+                    "response_format": {"type": "json_object"},
+                    "messages": [{"role": "system", "content": SYSTEM}, {"role": "user", "content": prompt}]}
+            r = requests.post(GQ_URL + "/chat/completions", headers={"Authorization": "Bearer " + key}, json=body, timeout=30)
+            if r.status_code == 400:                       # this model may not accept response_format: ask once without it
+                body.pop("response_format")
+                r = requests.post(GQ_URL + "/chat/completions", headers={"Authorization": "Bearer " + key}, json=body, timeout=30)
+            sc = r.status_code
+            if sc in (401, 403):
+                _GQ_COOL[model] = time.time() + 3600
+                last = "key galat/band" if sc == 401 else "access nahi"
+                continue
+            if sc in (400, 404):
+                _GQ_COOL[model] = time.time() + 6 * 3600
+                last = f"{model}: HTTP {sc} {data.redact(r.text)[:90]}"
+                continue
+            if sc == 429 or sc >= 500:
+                try:
+                    wait = float(r.headers.get("retry-after", 120))
+                except Exception:
+                    wait = 120.0
+                _GQ_COOL[model] = time.time() + max(30.0, min(wait, 3600.0))
+                last = f"{model}: HTTP {sc} (limit, {int(min(wait, 3600))}s ruk)"
+                continue
+            r.raise_for_status()
+            _GQ_CALLS.append(time.time())
+            return _votes_from(r.json()["choices"][0]["message"]["content"] or "", model, "GQ ")
+        except Exception as e:
+            last = data.redact(f"{model}: {e!r}")[:150]
+            data._err("gq", last)
+            if isinstance(e, requests.RequestException):
+                _GQ_COOL[model] = time.time() + 300
+    raise RuntimeError(last)
+
+
 def combine(res, ai, verif=None):
     """Merge rule engine + analyst panel + price verification. Adds eff_score for the state machine."""
     out = dict(res)
@@ -364,7 +468,7 @@ def combine(res, ai, verif=None):
     out["votes"] = []
     out["eff_score"] = res.get("score", 0.0)
     out["verif_note"] = ""
-    out["ai_note"] = ("AI analysts: not connected (GEMINI_API_KEY ya DEEPSEEK_API_KEY daalein)" if not enabled()
+    out["ai_note"] = ("AI analysts: not connected (GEMINI_API_KEY / GROQ_API_KEY / DEEPSEEK_API_KEY daalein)" if not enabled()
                       else "AI analysts: pehle jawab ka intezar...")
     if ai and time.time() - ai.get("ts", 0) > AI_STALE_S:
         ai = None
