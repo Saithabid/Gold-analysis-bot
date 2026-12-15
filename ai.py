@@ -5,6 +5,7 @@ with cool-downs on 429/404 and a rolling 24h call budget. combine() merges the p
 import json
 import os
 import re
+import threading
 import time
 from collections import deque
 
@@ -34,7 +35,7 @@ SYSTEM = ("You simulate a panel of three INDEPENDENT gold (XAUUSD) analysts who 
 
 
 def enabled():
-    return bool(data.key("GEMINI_API_KEY"))
+    return bool(data.key("GEMINI_API_KEY") or data.key("DEEPSEEK_API_KEY"))
 
 
 def calls_24h():
@@ -193,24 +194,56 @@ def _panel_call(prompt, apikey):
 
 
 def ask(market, fred, news, flow, event=None, verif=None, cal=None, reaction=None):
-    """Runs the analyst panel. Returns aggregate dict or None."""
-    apikey = data.key("GEMINI_API_KEY")
-    if not apikey:
-        data._health("ai", None, "not connected (GEMINI_API_KEY nahi hai)")
+    """Runs the analyst panels (Gemini and/or DeepSeek, in parallel). Returns aggregate dict or None."""
+    gkey, dkey = data.key("GEMINI_API_KEY"), data.key("DEEPSEEK_API_KEY")
+    if not gkey and not dkey:
+        data._health("ai", None, "not connected (GEMINI_API_KEY / DEEPSEEK_API_KEY nahi)")
         return None
     data._health("ai", None, "analysts soch rahe hain...")
-    if time.time() < _BACKOFF["until"]:
-        data._health("ai", False, f"rate limit: {int(_BACKOFF['until'] - time.time())}s wait ({_BACKOFF['why'][:60]})")
+    prompt = build_prompt(market, fred, news, flow, event, verif, cal, reaction)
+    res = {}
+
+    def run_g():
+        if not gkey:
+            return
+        if time.time() < _BACKOFF["until"]:
+            res["g_err"] = f"rate limit: {int(_BACKOFF['until'] - time.time())}s wait ({_BACKOFF['why'][:50]})"
+        elif calls_24h() >= DAILY_CAP:
+            res["g_err"] = f"daily budget {DAILY_CAP} reached"
+        else:
+            try:
+                res["g"] = _panel_call(prompt, gkey)
+            except Exception as e:
+                res["g_err"] = str(e)[:120]
+
+    def run_d():
+        if not dkey:
+            return
+        if ds_calls_24h() >= DS_DAILY_CAP:
+            res["d_err"] = f"daily budget {DS_DAILY_CAP} reached"
+        else:
+            try:
+                res["d"] = _ds_call(prompt, dkey)
+            except Exception as e:
+                res["d_err"] = str(e)[:120]
+
+    th = [threading.Thread(target=run_g, daemon=True), threading.Thread(target=run_d, daemon=True)]
+    for t in th:
+        t.start()
+    for t in th:
+        t.join(timeout=75)
+    if dkey:
+        data._health("ds", True if res.get("d") else False if res.get("d_err") else None,
+                     f"{len(res['d'])}/3 · {res['d'][0]['model']} · {ds_calls_24h()} calls/24h" if res.get("d")
+                     else f"DeepSeek: {res.get('d_err', 'jawab nahi aaya')}")
+    else:
+        data._health("ds", None, "off (DEEPSEEK_API_KEY Render mein daalein)")
+    ok = (res.get("g") or []) + (res.get("d") or [])
+    if not ok:
+        data._health("ai", False, " | ".join(x for x in (res.get("g_err"), res.get("d_err")) if x)[:150] or "koi jawab nahi")
         return None
-    if calls_24h() >= DAILY_CAP:
-        data._health("ai", False, f"daily budget {DAILY_CAP} reached (GEMINI_DAILY_CAP)")
-        return None
-    try:
-        ok = _panel_call(build_prompt(market, fred, news, flow, event, verif, cal, reaction), apikey)
-    except Exception as e:
-        data._health("ai", False, f"{str(e)[:150]}")
-        return None
-    need = 2 if len(ok) >= 3 else len(ok)
+    n = len(ok)
+    need = max(2, -(-2 * n // 3)) if n > 1 else 1          # two thirds of all analysts must agree (3 -> 2, 4 -> 3, 6 -> 4)
     buy = [r for r in ok if r["decision"] == "BUY"]
     sell = [r for r in ok if r["decision"] == "SELL"]
     grp, dec = [], "NEUTRAL"
@@ -219,15 +252,109 @@ def ask(market, fred, news, flow, event=None, verif=None, cal=None, reaction=Non
     elif len(sell) >= need and len(sell) > len(buy):
         grp, dec = sell, "SELL"
     if grp:
-        conf = sum(r["confidence"] for r in grp) / len(grp) - 3 * max(0, 3 - len(ok))
+        conf = sum(r["confidence"] for r in grp) / len(grp) - 3 * max(0, 3 - n)
         reason = grp[0]["reason"]
     else:
         conf, reason = 55, next((r["reason"] for r in ok if r["decision"] == "NEUTRAL"), "")
     out = {"decision": dec, "confidence": max(50, min(CONF_CAP, conf)), "reason": reason,
-           "model": ok[0]["model"], "n_ok": len(ok), "ts": time.time(),
+           "model": ok[0]["model"], "n_ok": n, "n_all": 3 * ((1 if gkey else 0) + (1 if dkey else 0)), "ts": time.time(),
            "votes": [{k: r[k] for k in ("role", "decision", "confidence", "reason")} for r in ok]}
-    data._health("ai", True, f"{len(ok)}/3 analysts {dec} · {ok[0]['model']} · {calls_24h()} calls/24h")
+    parts = ([f"Gemini {len(res['g'])}/3"] if res.get("g") else []) + ([f"DeepSeek {len(res['d'])}/3"] if res.get("d") else [])
+    data._health("ai", True, f"{' + '.join(parts)} → {dec} · {calls_24h()}+{ds_calls_24h()} calls/24h")
     return out
+
+
+# ----------------------------------------------------------------- DeepSeek (second, independent panel)
+DS_URL = "https://api.deepseek.com"
+DS_DAILY_CAP = int(os.environ.get("DEEPSEEK_DAILY_CAP") or 400)
+DS_STATIC = ["deepseek-v4-flash", "deepseek-flash", "deepseek-chat"]       # cheap/fast chat models; env DEEPSEEK_MODEL overrides
+_DS_BAD = re.compile(r"reason|pro\b|coder|vl|ocr|speech|tts|embed", re.I)
+_DS_CALLS = deque()
+_DS_COOL = {}
+_DS_MODELS = {"list": None, "t": 0.0}
+
+
+def ds_calls_24h():
+    now = time.time()
+    while _DS_CALLS and now - _DS_CALLS[0] > 86400:
+        _DS_CALLS.popleft()
+    return len(_DS_CALLS)
+
+
+def _ds_chain(key):
+    now = time.time()
+    if _DS_MODELS["list"] is None or now - _DS_MODELS["t"] > 6 * 3600:
+        names = []
+        try:
+            r = requests.get(DS_URL + "/models", headers={"Authorization": "Bearer " + key}, timeout=10)
+            if r.status_code == 200:
+                names = [m.get("id", "") for m in r.json().get("data", []) if m.get("id") and not _DS_BAD.search(m["id"])]
+                names.sort(key=lambda n: (0 if "flash" in n else 1 if "chat" in n else 2, n))
+            else:
+                raise RuntimeError(f"HTTP {r.status_code}")
+        except Exception as e:
+            data._err("ds_models", e)
+        _DS_MODELS["list"], _DS_MODELS["t"] = names, (now if names else now - 6 * 3600 + 180)
+    chain, seen = [], set()
+    for n in [os.environ.get("DEEPSEEK_MODEL", "").strip()] + (_DS_MODELS["list"] or [])[:3] + DS_STATIC:
+        if n and n not in seen:
+            seen.add(n)
+            chain.append(n)
+    return [n for n in chain if _DS_COOL.get(n, 0) <= now]
+
+
+def _votes_from(txt, model, prefix):
+    txt = re.sub(r"^```(?:json)?|```$", "", txt.strip(), flags=re.M).strip()
+    j = json.loads(txt)
+    raw = j["analysts"] if isinstance(j, dict) and "analysts" in j else [j] if isinstance(j, dict) else j
+    votes = []
+    for a in raw:
+        dec = str(a.get("decision", "")).upper().strip()
+        if dec not in ("BUY", "SELL", "NEUTRAL"):
+            continue
+        votes.append({"role": (prefix + str(a.get("role", "Panel")))[:14], "decision": dec, "model": model,
+                      "confidence": max(50, min(CONF_CAP, int(float(a.get("confidence", 60))))),
+                      "reason": str(a.get("reason", ""))[:200]})
+    if not votes:
+        raise ValueError("no valid analyst answers")
+    return votes
+
+
+def _ds_call(prompt, key):
+    """DeepSeek panel (OpenAI-compatible chat API). Returns votes, raises RuntimeError if every model failed."""
+    last = "no model available"
+    deadline = time.time() + 40
+    for model in _ds_chain(key):
+        if time.time() > deadline:
+            break
+        try:
+            r = requests.post(DS_URL + "/chat/completions", headers={"Authorization": "Bearer " + key},
+                              json={"model": model, "temperature": 0.2, "max_tokens": 900, "stream": False,
+                                    "response_format": {"type": "json_object"},
+                                    "messages": [{"role": "system", "content": SYSTEM}, {"role": "user", "content": prompt}]},
+                              timeout=30)
+            sc = r.status_code
+            if sc in (401, 402, 403):
+                _DS_COOL[model] = time.time() + 3600
+                last = {401: "key galat/band", 402: "balance/free credit khatam", 403: "access nahi"}[sc]
+                continue
+            if sc == 404 or (sc == 400 and "model" in r.text.lower()):
+                _DS_COOL[model] = time.time() + 6 * 3600
+                last = f"{model}: model nahi mila"
+                continue
+            if sc == 429 or sc >= 500:
+                _DS_COOL[model] = time.time() + 120
+                last = f"{model}: HTTP {sc}"
+                continue
+            r.raise_for_status()
+            _DS_CALLS.append(time.time())
+            return _votes_from(r.json()["choices"][0]["message"]["content"], model, "DS ")
+        except Exception as e:
+            last = data.redact(f"{model}: {e!r}")[:150]
+            data._err("ds", last)
+            if isinstance(e, requests.RequestException):
+                _DS_COOL[model] = time.time() + 300
+    raise RuntimeError(last)
 
 
 def combine(res, ai, verif=None):
@@ -237,7 +364,7 @@ def combine(res, ai, verif=None):
     out["votes"] = []
     out["eff_score"] = res.get("score", 0.0)
     out["verif_note"] = ""
-    out["ai_note"] = ("AI analysts: not connected (GEMINI_API_KEY daalein)" if not enabled()
+    out["ai_note"] = ("AI analysts: not connected (GEMINI_API_KEY ya DEEPSEEK_API_KEY daalein)" if not enabled()
                       else "AI analysts: pehle jawab ka intezar...")
     if ai and time.time() - ai.get("ts", 0) > AI_STALE_S:
         ai = None
@@ -255,7 +382,7 @@ def combine(res, ai, verif=None):
                 conf = 0.6 * conf + 0.4 * ac + 4
                 eff = max(-1.0, min(1.0, eff * 1.15))
                 out["agreement"] = "confirmed"
-                out["ai_note"] = f"AI PANEL CONFIRMED {a} ({n}/3 analysts){why}"
+                out["ai_note"] = f"AI PANEL CONFIRMED {a} ({n}/{ai.get('n_all', 3)} analysts){why}"
             elif a == "NEUTRAL":
                 conf, eff = max(50, conf - 10), eff * 0.7
                 out["agreement"] = "ai_unsure"
