@@ -15,6 +15,7 @@ from dash import Dash, Input, Output, ctx, dcc, html
 
 import ai
 import data
+import entry_gate
 import events
 import monitor
 import notify
@@ -23,7 +24,7 @@ import signal_engine
 import signal_state
 import tracker
 
-VERSION = "v8.5.1"
+VERSION = "v8.6"
 PKT = timezone(timedelta(hours=5))
 STATE = {"market": {}, "fred": {}, "news": [], "flow": None, "ai": None, "quotes": {}, "verif": None,
          "event": None, "alerts": [], "monitor": [], "pos": {"cot": None, "mfx": None}, "result": None, "updated": None, "seen": set(), "cal": [], "calstate": None}
@@ -96,10 +97,17 @@ def _publish():
                 cs0 = STATE["calstate"]
                 fresh = bool(ev and ev.get("big") and now - ev["ts"] < 180) or bool(cs0 and cs0["mode"] == "LIVE")
                 raw, raw_conf = res["decision"], res["confidence"]
-                final = SIG.step(res["eff_score"], fresh, res["price"], now, FAST["on"])
+                eff_in, gate_checks, gate_dir = res["eff_score"], None, None
+                tgt = ("BUY" if eff_in >= signal_state.ENTER else "SELL" if eff_in <= -signal_state.ENTER else None)
+                if tgt and SIG.cur in (None, "NEUTRAL"):              # a NEW signal must pass the entry checklist first
+                    ok_gate, gate_checks = entry_gate.check(res, g, STATE["calstate"], verif, tgt, now)
+                    gate_dir = tgt
+                    if not ok_gate and not fresh:
+                        eff_in = 0.0                                  # not allowed to start yet: stay WAIT
+                final = SIG.step(eff_in, fresh, res["price"], now, FAST["on"])
                 conf, pup = signal_state.confidence_for(final, res["eff_score"], raw, raw_conf)
                 res.update(raw_decision=raw, decision=final, confidence=conf, prob_up=pup,
-                           since=SIG.since, entry=SIG.entry)
+                           since=SIG.since, entry=SIG.entry, gate=gate_checks, gate_dir=gate_dir)
                 if final == "NEUTRAL" and raw == "NEUTRAL" and not fresh:
                     res["ai_note"] = "AI aaram par: signal WAIT (peela) hai. BUY/SELL banne par hi AI tajziya karega (quota bachane ke liye)"
             else:
@@ -732,7 +740,7 @@ app.layout = html.Div([
 CAT_COLORS = {"India/Nifty": "#f472b6", "Gold": "#f5b301", "Fed/Macro": "#38bdf8", "Iran/Gulf": "#fb923c",
               "Russia/Ukraine": "#a78bfa", "USA Politics": "#2dd4bf"}
 HEALTH_LABELS = [("gold", "Gold feed"), ("td", "TwelveData"), ("sq", "Swissquote"), ("market", "Market data"),
-                 ("news", "News"), ("fred", "Fed"), ("cal", "Calendar"), ("flow", "Order flow"), ("ai", "AI analysts"),
+                 ("news", "News"), ("fred", "Fed"), ("cal", "Calendar"), ("flow", "Order flow"), ("ai", "AI analysts"), ("ds", "DeepSeek"),
                  ("planet", "Planet indicator"), ("cot", "CFTC COT"), ("mfx", "Myfxbook")]
 
 
@@ -917,6 +925,14 @@ def hero(res, g, verif, ev, cs=None):
         html.Div(html.Div(style={"width": f"{max(2, min(100, conf))}%"}), className="hero-bar"),
         html.Div([html.Span(f"{'▲' if r['bull'] else '▼'} {r['text']}", className="chip") for r in res["reasons"]], className="chips"),
     ]
+    gate = res.get("gate")
+    if gate and dec == "NEUTRAL":                       # a BUY/SELL is forming but the checklist has not passed yet
+        bad = [c for c in gate if not c["ok"]]
+        kids.append(html.Div([html.Div(f"🧠 {res.get('gate_dir')} soch rahe hain, abhi entry nahi: " +
+                                       ("checklist poori nahi" if bad else "ek aur tasdeeq ka intezar"), className="small",
+                                       style={"color": "#fff", "fontWeight": "700", "marginBottom": "4px"}),
+                              *[html.Div(f"{'✔' if c['ok'] else '✖'} {c['name']}: {c['note']}", className="small",
+                                         style={"color": "#fff", "opacity": ".92"}) for c in gate]], className="hold"))
     if res.get("votes"):
         kids.append(html.Div([html.Span(f"🤖 {v['role']}: {v['decision']} {v['confidence']}%", className="chip") for v in res["votes"]], className="chips"))
     kids.append(html.Div(verif_chips(verif), className="chips"))
@@ -1337,7 +1353,7 @@ def status():
                    alerts=[a["text"][:100] for a in st["alerts"][-5:]], ai_calls_24h=ai.calls_24h(), news_count=len(st["news"]),
                    calendar={"mode": cs["mode"], "next": [{"title": e["title"], "in_min": round((e["ts"] - now) / 60)}
                                                          for e in cs["next"][:4]]} if cs else None,
-                   keys_set={"gemini": ai.enabled(), "twelvedata": bool(data.key("TWELVEDATA_API_KEY")),
+                   keys_set={"gemini": bool(data.key("GEMINI_API_KEY")), "deepseek": bool(data.key("DEEPSEEK_API_KEY")), "twelvedata": bool(data.key("TWELVEDATA_API_KEY")),
                              "finnhub": bool(data.key("FINNHUB_API_KEY"))},
                    pid=os.getpid(), workers=workers, health=data.HEALTH, last_errors=data.LAST_ERR, uptime_s=int(now - START),
                    threads=sorted(t.name for t in threading.enumerate() if t.daemon))
