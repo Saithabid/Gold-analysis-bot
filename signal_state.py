@@ -49,7 +49,10 @@ class SignalState:
             if abs(eff) >= FLIP and (event or self._persist(tgt, 180 * k, now)):
                 self._set(tgt, price, now)
             elif abs(eff) < FLIP:
-                self.pend = None
+                # score points the OTHER way but not strongly enough to flip: do NOT keep holding our old signal forever
+                # (old bug: BUY stayed 13 hours, 57$ under water). Let it go to WAIT after the normal 3-min confirmation.
+                if self._persist("NEUTRAL", 180 * k, now):
+                    self._set("NEUTRAL", price, now)
         return self.cur
 
 
