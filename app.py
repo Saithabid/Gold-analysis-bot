@@ -24,7 +24,7 @@ import signal_engine
 import signal_state
 import tracker
 
-VERSION = "v8.7"
+VERSION = "v8.7.1"
 PKT = timezone(timedelta(hours=5))
 STATE = {"market": {}, "fred": {}, "news": [], "flow": None, "ai": None, "quotes": {}, "verif": None,
          "event": None, "alerts": [], "monitor": [], "pos": {"cot": None, "mfx": None}, "result": None, "updated": None, "seen": set(), "cal": [], "calstate": None}
@@ -47,7 +47,10 @@ MASTER = _load_master()     # the ON/OFF switch. OFF = no worker touches any net
 
 
 def set_master(on):
+    was_off_s = time.time() - MASTER["since"] if not MASTER["on"] else 0
     MASTER["on"], MASTER["since"] = bool(on), time.time()
+    if on and was_off_s > 600:                           # woke up after a long pause: the old signal/entry is stale, start fresh
+        SIG.cur = SIG.since = SIG.entry = SIG.pend = None
     try:
         with open(MASTER_FILE, "w") as f:
             json.dump(MASTER, f)
@@ -105,9 +108,17 @@ def _publish():
                     if not ok_gate and not fresh:
                         eff_in = 0.0                                  # not allowed to start yet: stay WAIT
                 final = SIG.step(eff_in, fresh, res["price"], now, FAST["on"])
+                stopped = None
+                if final in ("BUY", "SELL") and SIG.entry and g:      # a held signal that price has clearly beaten must not stay alive
+                    risk = monitor.ref_risk(g["series"], res["price"])
+                    adverse = (SIG.entry - res["price"]) * (1 if final == "BUY" else -1)
+                    if adverse >= 2 * risk or (adverse >= risk and raw != final):
+                        stopped = f"{final} signal band: price entry se ${adverse:.0f} khilaf gaya (SL zone), engine ab {raw}"
+                        SIG._set("NEUTRAL", res["price"], now)
+                        final = "NEUTRAL"
                 conf, pup = signal_state.confidence_for(final, res["eff_score"], raw, raw_conf)
                 res.update(raw_decision=raw, decision=final, confidence=conf, prob_up=pup,
-                           since=SIG.since, entry=SIG.entry, gate=gate_checks, gate_dir=gate_dir)
+                           since=SIG.since, entry=SIG.entry, gate=gate_checks, gate_dir=gate_dir, stopped=stopped)
                 if final == "NEUTRAL" and raw == "NEUTRAL" and not fresh:
                     res["ai_note"] = "AI aaram par: signal WAIT (peela) hai. BUY/SELL banne par hi AI tajziya karega (quota bachane ke liye)"
             else:
@@ -925,6 +936,10 @@ def hero(res, g, verif, ev, cs=None):
         html.Div(html.Div(style={"width": f"{max(2, min(100, conf))}%"}), className="hero-bar"),
         html.Div([html.Span(f"{'▲' if r['bull'] else '▼'} {r['text']}", className="chip") for r in res["reasons"]], className="chips"),
     ]
+    if res.get("stopped"):
+        kids.append(html.Div("🛑 " + res["stopped"] + ". Naye signal ka intezar.", className="small",
+                             style={"color": "#fff", "fontWeight": "700", "background": "rgba(0,0,0,.28)", "padding": "8px 12px",
+                                    "borderRadius": "12px", "marginTop": "8px"}))
     gate = res.get("gate")
     if gate and dec == "NEUTRAL":                       # a BUY/SELL is forming but the checklist has not passed yet
         bad = [c for c in gate if not c["ok"]]
